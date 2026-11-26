@@ -139,7 +139,8 @@ class FakeGitHubClient:
     """
 
     def __init__(self) -> None:
-        self.diff_to_return = "diff --git a/a.py b/a.py\n+new line\n"
+        # A real git diff (3 files, +3 / -2), because the task now parses it.
+        self.diff_to_return = (FIXTURES_DIR / "diffs" / "16_multi_file.diff").read_bytes().decode("utf-8")
         self.error_to_raise: Exception | None = None
         self.comments_upserted: list[tuple[str, int, str]] = []
 

@@ -1,12 +1,16 @@
 import pytest
 import json
 import logging
+from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
 from reviewer.ingest import webhook
 from reviewer.agent.nodes import ReviewError
 from reviewer.ingest.github_client import GitHubAPIError
+
+DIFFS_DIR = Path(__file__).parent / "fixtures" / "diffs"
+
 
 def modified(body: bytes, change: Callable[[dict[str, Any]], None]) -> bytes:
     """Parse JSON bytes, mutate the dict via `change(data)`, and re-encode."""
@@ -323,6 +327,80 @@ class TestPostedComment:
         assert number == payload["number"]
         assert fake_review.review_to_return in body
         assert payload["pull_request"]["head"]["sha"][:7] in body
+
+    def test_comment_header_shows_the_parsed_size(self, post_webhook, opened, fake_github, fake_review):
+        # W22: the default fake diff is 16_multi_file (3 files, +3 / -2, matching git --numstat).
+        post_webhook("pull_request", opened, delivery="deliv-w22")
+
+        (_, _, body), = fake_github.comments_upserted
+        assert "_3 files changed, +3 / −2_" in body
+
+    def test_unparseable_diff_posts_an_error_and_is_not_retried(self, post_webhook, opened, caplog, fake_github, fake_review):
+        # W23: a malformed diff never reaches the LLM. The PR gets an explicit
+        # comment, and the delivery stays claimed because a retry would fail the same way.
+        caplog.set_level(logging.INFO, logger="reviewer.ingest.webhook")
+        fake_github.diff_to_return = "diff --git a/a.py b/a.py\n@@ -1,2 +1,2 @@\n-only one line\n"
+        delivery = "deliv-w23"
+
+        post_webhook("pull_request", opened, delivery=delivery)
+        post_webhook("pull_request", opened, delivery=delivery)  # the redelivery
+
+        assert fake_review.diffs_reviewed == []
+        (_, _, body), = fake_github.comments_upserted
+        assert "Not reviewed: the diff could not be parsed" in body
+        assert count_logs(caplog, f"[{delivery}] Could not parse the diff") == 1
+        assert count_logs(caplog, f"[{delivery}] Duplicate delivery ignored") == 1
+        assert delivery in webhook.PROCESSED_DELIVERIES
+
+    def test_no_text_changes_skips_the_llm(self, post_webhook, opened, fake_github, fake_review):
+        # W24: a pure rename has no hunks, so there is nothing to send to Gemini.
+        fake_github.diff_to_return = (
+            "diff --git a/old.txt b/new.txt\n"
+            "similarity index 100%\n"
+            "rename from old.txt\n"
+            "rename to new.txt\n"
+        )
+
+        post_webhook("pull_request", opened, delivery="deliv-w24")
+
+        assert fake_review.diffs_reviewed == []
+        (_, _, body), = fake_github.comments_upserted
+        assert "Nothing to review: this PR has no reviewable text changes" in body
+        assert "_1 file changed, +0 / −0_" in body
+        assert "Not reviewed" not in body  # a rename is kept, just has no lines
+
+    def test_skipped_files_are_listed_and_never_sent_to_the_llm(self, post_webhook, opened, fake_github, fake_review):
+        # W25: a lockfile next to real code. Only the code reaches Gemini; the
+        # lockfile is named in the comment, so nothing is skipped silently.
+        code = fake_github.diff_to_return  # 16_multi_file: 3 reviewable files
+        lockfile = (
+            "diff --git a/uv.lock b/uv.lock\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/uv.lock\n"
+            "+++ b/uv.lock\n"
+            "@@ -1 +1 @@\n"
+            "-version = 1\n"
+            "+version = 2\n"
+        )
+        fake_github.diff_to_return = code + lockfile
+
+        post_webhook("pull_request", opened, delivery="deliv-w25")
+
+        assert fake_review.diffs_reviewed == [code]
+        (_, _, body), = fake_github.comments_upserted
+        assert "_4 files changed, +4 / −3_" in body  # the header still counts the whole PR
+        assert "**Not reviewed (1 file):**\n- `uv.lock` (lockfile)" in body
+
+    def test_only_skipped_files_skips_the_llm(self, post_webhook, opened, fake_github, fake_review):
+        # W26
+        fake_github.diff_to_return = (DIFFS_DIR / "06_binary.diff").read_bytes().decode("utf-8")
+
+        post_webhook("pull_request", opened, delivery="deliv-w26")
+
+        assert fake_review.diffs_reviewed == []
+        (_, _, body), = fake_github.comments_upserted
+        assert "Nothing to review" in body
+        assert "- `img.png` (binary)" in body
 
     def test_failed_review_posts_nothing_and_is_retried(self, post_webhook, opened, caplog, fake_github, fake_review):
         # W21: e.g. Gemini's free tier returns 429 → no comment, and Redeliver retries.

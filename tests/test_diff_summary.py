@@ -7,7 +7,7 @@ diff --git a/calc.py b/calc.py
 index 1111111..2222222 100644
 --- a/calc.py
 +++ b/calc.py
-@@ -1,3 +1,4 @@
+@@ -1,2 +1,3 @@
  def add(a, b):
 -    return a+b
 +    return a + b
