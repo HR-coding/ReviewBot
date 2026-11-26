@@ -1,0 +1,16 @@
+diff --git a/big.txt b/big2.txt
+similarity index 90%
+rename from big.txt
+rename to big2.txt
+index e8823e1..5401050 100644
+--- a/big.txt
++++ b/big2.txt
+@@ -12,7 +12,7 @@
+ 12
+ 13
+ 14
+-15
++fifteen
+ 16
+ 17
+ 18

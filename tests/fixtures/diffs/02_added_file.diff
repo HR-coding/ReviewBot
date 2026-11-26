@@ -1,0 +1,8 @@
+diff --git a/new.py b/new.py
+new file mode 100644
+index 0000000..cbc9a4f
+--- /dev/null
++++ b/new.py
+@@ -0,0 +1,2 @@
++def mean(xs):
++    return sum(xs) / len(xs)

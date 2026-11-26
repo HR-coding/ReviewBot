@@ -1,0 +1,21 @@
+diff --git a/m.py b/m.py
+index 6322dc5..6633816 100644
+--- a/m.py
++++ b/m.py
+@@ -1,6 +1,6 @@
+ def first():
+     a = 1
+-    b = 2
++    b = 20
+     c = 3
+     d = 4
+     e = 5
+@@ -15,6 +15,7 @@ def second():
+     k = 11
+     l = 12
+     m = 13
+-    n = 14
++    n = 140
++    extra = True
+     o = 15
+     return o

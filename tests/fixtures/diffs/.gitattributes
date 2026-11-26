@@ -1,0 +1,2 @@
+# Diff fixtures must stay byte-exact (CRLF, trailing tabs/spaces): no EOL conversion.
+* -text

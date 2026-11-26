@@ -1,0 +1,12 @@
+diff --git a/orig.txt b/copy.txt
+similarity index 94%
+copy from orig.txt
+copy to copy.txt
+index 0ff3bbb..d4de868 100644
+--- a/orig.txt
++++ b/copy.txt
+@@ -18,3 +18,4 @@
+ 18
+ 19
+ 20
++21
