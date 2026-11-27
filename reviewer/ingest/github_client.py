@@ -33,6 +33,10 @@ class GitHubAPIError(Exception):
         super().__init__(f"{prefix} : {message}")
 
 
+class ResponseTooLargeError(GitHubAPIError):
+    """A download went over its byte cap and was abandoned (nothing is returned)."""
+
+
 def _is_secondary_rate_limit(response: httpx.Response) -> bool:
     if response.status_code not in (403, 429):
         return False
@@ -217,6 +221,50 @@ class GitHubClient:
             headers={"Accept": "application/vnd.github.diff"},
         )
         return response.text
+
+    async def download_tarball(self, repo: str, sha: str, *, max_bytes: int) -> bytes:
+        """The repo's source at `sha` as a .tar.gz, refusing anything over `max_bytes`.
+
+        GitHub answers with a 302 to codeload.github.com, so redirects are followed
+        for this call only. httpx drops the Authorization header on a redirect to
+        another host, so the token never reaches codeload (test D1-G3 checks this).
+
+        The body is STREAMED and counted, not read in one go: a huge archive is
+        abandoned as soon as it crosses the cap instead of being held in memory
+        first. A lying or missing Content-Length doesn't help: the count is of
+        the bytes actually received.
+
+        One attempt, no retries (a stream can't be replayed by `_request`); the
+        caller's task-level retry covers transient failures.
+        Raises ResponseTooLargeError over the cap, GitHubAPIError otherwise.
+        """
+        url = f"/repos/{repo}/tarball/{sha}"
+        chunks: list[bytes] = []
+        received = 0
+        try:
+            async with self._client.stream(
+                "GET", url, headers={"Accept": "application/vnd.github+json"}, follow_redirects=True
+            ) as response:
+                if not response.is_success:
+                    await response.aread()  # small error body, needed for .text
+                    logger.error("GitHub API failed GET %s: status=%s", url, response.status_code)
+                    raise _error(response, None)
+
+                declared = response.headers.get("content-length")
+                if declared is not None and declared.isdigit() and int(declared) > max_bytes:
+                    raise ResponseTooLargeError(f"tarball is {declared} bytes, over the {max_bytes}-byte cap")
+
+                async for chunk in response.aiter_bytes():
+                    received += len(chunk)
+                    if received > max_bytes:
+                        raise ResponseTooLargeError(f"tarball passed the {max_bytes}-byte cap while downloading")
+                    chunks.append(chunk)
+        except httpx.RequestError as err:
+            logger.error("GitHub API failed GET %s: %s", url, type(err).__name__)
+            raise _error(None, err) from err
+
+        logger.info("Downloaded %s@%s tarball: %d bytes", repo, sha[:7], received)
+        return b"".join(chunks)
 
     async def post_comment(self, repo: str, number: int, body: str) -> str:
         response = await self._request(
