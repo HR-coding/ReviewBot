@@ -541,3 +541,93 @@ class TestUpsertComment:
         assert len(api.comments) == 1
         assert api.methods().count("POST") == 1
         assert api.methods()[-1] == "PATCH"
+
+
+class TestDownloadTarball:
+    """D1: `download_tarball` follows GitHub's redirect, never leaks the token, and enforces the byte cap."""
+
+    SHA = "90b0cdc93e002cd655d651df9133e1e4c1773e4f"
+    CODELOAD = "https://codeload.github.com/HR-coding/pr-reviewer-sandbox/legacy.tar.gz/90b0cdc"
+
+    def redirecting(self, final: httpx.Response):
+        """GitHub's real shape: api.github.com answers 302 → codeload serves the bytes."""
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.url.host == "api.github.com":
+                return httpx.Response(302, headers={"location": self.CODELOAD})
+            return final
+
+        return handler, requests
+
+    @pytest.mark.anyio
+    async def test_follows_the_redirect_and_returns_the_bytes(self, make_client):
+        # D1-G1, G2
+        handler, requests = self.redirecting(httpx.Response(200, content=b"TARBALL"))
+        async with make_client(handler) as gh:
+            data = await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
+
+        assert data == b"TARBALL"
+        assert [r.url.path for r in requests] == [
+            f"/repos/HR-coding/pr-reviewer-sandbox/tarball/{self.SHA}",
+            "/HR-coding/pr-reviewer-sandbox/legacy.tar.gz/90b0cdc",
+        ]
+
+    @pytest.mark.anyio
+    async def test_token_is_not_sent_to_codeload(self, make_client):
+        # D1-G3: the token goes to api.github.com only; httpx drops it on a cross-host redirect.
+        handler, requests = self.redirecting(httpx.Response(200, content=b"x"))
+        async with make_client(handler) as gh:
+            await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
+
+        api, codeload = requests
+        assert api.headers["authorization"] == f"Bearer {TOKEN}"
+        assert "authorization" not in codeload.headers
+
+    @pytest.mark.anyio
+    async def test_declared_size_over_the_cap_is_refused(self, make_client):
+        # D1-G4
+        handler, _ = self.redirecting(httpx.Response(200, content=b"x" * 101))
+        async with make_client(handler) as gh:
+            with pytest.raises(github_client.ResponseTooLargeError, match="101 bytes"):
+                await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
+
+    @pytest.mark.anyio
+    async def test_streamed_size_over_the_cap_is_refused(self, make_client):
+        # D1-G5: no Content-Length (chunked), so only counting the bytes catches it.
+        sent: list[int] = []
+
+        async def endless():
+            for _ in range(1000):
+                sent.append(1)
+                yield b"x" * 64
+
+        handler, _ = self.redirecting(httpx.Response(200, content=endless()))
+        async with make_client(handler) as gh:
+            with pytest.raises(github_client.ResponseTooLargeError, match="while downloading"):
+                await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=200)
+        assert len(sent) < 10  # stopped right after the cap, not after the whole stream
+
+    @pytest.mark.anyio
+    async def test_not_found_raises_github_api_error(self, make_client):
+        # D1-G6
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404, json={"message": "Not Found"})
+
+        async with make_client(handler) as gh:
+            with pytest.raises(GitHubAPIError) as info:
+                await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
+        assert info.value.status_code == 404
+        assert "Not Found" in info.value.message
+
+    @pytest.mark.anyio
+    async def test_network_error_raises_github_api_error(self, make_client):
+        # D1-G7
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("boom", request=request)
+
+        async with make_client(handler) as gh:
+            with pytest.raises(GitHubAPIError) as info:
+                await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
+        assert isinstance(info.value.__cause__, httpx.ConnectError)
