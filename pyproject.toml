@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.10.0",
+    "docker>=7",
     "fastapi>=0.165.0",
     "google-genai>=3.6.1",
     "httpx>=0.28.1",
