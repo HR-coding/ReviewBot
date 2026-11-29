@@ -34,7 +34,7 @@ class TestSettings:
         assert len(s.webhook_secret.get_secret_value()) >= 16
 
     def test_env_file_is_anchored_to_the_project_root(self):
-        # C4: a bare ".env" is resolved against the CURRENT directory, so running
+        # A bare ".env" is resolved against the CURRENT directory, so running
         # from scripts/ found no .env at all. The path must be absolute and point
         # at <root>/.env, wherever the process starts. (Checks the path only:
         # tests never load the real .env, which holds real secrets.)

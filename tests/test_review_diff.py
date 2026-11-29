@@ -115,7 +115,6 @@ class TestReviewDiff:
         assert fake_gemini.calls == []
 
     async def test_too_large_diff_skips_the_model(self, fake_gemini):
-        # R5
         result = await review_diff("x" * (MAX_DIFF_CHARS + 1))
 
         assert "Review skipped" in result
@@ -167,7 +166,7 @@ class TestReviewDiff:
         assert fake_gemini.calls == []
 
     async def test_bug_in_our_code_is_not_disguised_as_review_error(self, fake_gemini):
-        # R15: only network errors become ReviewError. A programming error must
+        # Only network errors become ReviewError. A programming error must
         # propagate, so the task logs it with a full traceback.
         fake_gemini.error = AttributeError("'NoneType' object has no attribute 'x'")
 
@@ -232,7 +231,6 @@ class TestRetryConfig:
     """The client is built with a timeout and retries only for temporary failures."""
 
     def test_http_options(self):
-        # R11
         opts = nodes._http_options()
 
         assert opts.timeout == nodes.TIMEOUT_SECONDS * 1000  # milliseconds

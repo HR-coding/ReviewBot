@@ -227,7 +227,7 @@ class GitHubClient:
 
         GitHub answers with a 302 to codeload.github.com, so redirects are followed
         for this call only. httpx drops the Authorization header on a redirect to
-        another host, so the token never reaches codeload (test D1-G3 checks this).
+        another host, so the token never reaches codeload.
 
         The body is STREAMED and counted, not read in one go: a huge archive is
         abandoned as soon as it crosses the cap instead of being held in memory

@@ -67,7 +67,7 @@ def scripted(*steps):
 
 
 @pytest.mark.anyio
-async def test_get_pr_diff_request_shape(make_client):  # G1
+async def test_get_pr_diff_request_shape(make_client):
     captured: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -87,7 +87,7 @@ async def test_get_pr_diff_request_shape(make_client):  # G1
 
 
 @pytest.mark.anyio
-async def test_post_comment_request_shape(make_client):  # G2
+async def test_post_comment_request_shape(make_client):
     captured: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -106,7 +106,7 @@ async def test_post_comment_request_shape(make_client):  # G2
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("status", [401, 404, 422, 500])
-async def test_non_2xx_raises_github_api_error(make_client, sleeps, status):  # G3
+async def test_non_2xx_raises_github_api_error(make_client, sleeps, status):
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -126,7 +126,7 @@ async def test_non_2xx_raises_github_api_error(make_client, sleeps, status):  # 
 
 
 @pytest.mark.anyio
-async def test_network_error_raises_chained_github_api_error(make_client):  # G4
+async def test_network_error_raises_chained_github_api_error(make_client):
     original_err = httpx.ConnectError("down")
     handler, requests = scripted(*[original_err] * MAX_ATTEMPTS)
 
@@ -140,7 +140,7 @@ async def test_network_error_raises_chained_github_api_error(make_client):  # G4
 
 
 @pytest.mark.anyio
-async def test_token_never_leaks_in_logs(make_client, caplog):  # G5
+async def test_token_never_leaks_in_logs(make_client, caplog):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401, text="Bad credentials")
 
@@ -156,7 +156,6 @@ class TestRetries:
     """GET (fetching the diff) is safe to repeat, so temporary failures are retried."""
 
     async def test_temporary_errors_are_retried_until_success(self, make_client, sleeps):
-        # G6
         handler, requests = scripted(
             httpx.Response(502), httpx.Response(502), httpx.Response(200, text="the diff")
         )
@@ -168,7 +167,6 @@ class TestRetries:
         assert len(sleeps.delays) == 2
 
     async def test_gives_up_after_max_attempts(self, make_client, sleeps):
-        # G7
         handler, requests = scripted(*[httpx.Response(500, text="down")] * MAX_ATTEMPTS)
 
         async with make_client(handler) as gh:
@@ -190,7 +188,6 @@ class TestRetries:
         ],
     )
     async def test_permanent_errors_are_not_retried(self, make_client, sleeps, status, text):
-        # G8
         handler, requests = scripted(httpx.Response(status, text=text))
 
         async with make_client(handler) as gh:
@@ -202,7 +199,7 @@ class TestRetries:
         assert sleeps.delays == []
 
     async def test_read_timeout_on_get_is_retried(self, make_client):
-        # G15: for a GET, an unknown outcome is harmless: reading twice changes nothing.
+        # For a GET, an unknown outcome is harmless: reading twice changes nothing.
         handler, requests = scripted(httpx.ReadTimeout("slow"), httpx.Response(200, text="the diff"))
 
         async with make_client(handler) as gh:
@@ -216,7 +213,6 @@ class TestRateLimits:
     """GitHub says how long to wait (headers); the client waits exactly that, within limits."""
 
     async def test_retry_after_header_is_obeyed(self, make_client, sleeps):
-        # G9: the "simulated 429 is retried" from Phase 1's done-when.
         handler, requests = scripted(
             httpx.Response(429, headers={"retry-after": "7"}), httpx.Response(200, text="the diff")
         )
@@ -241,7 +237,7 @@ class TestRateLimits:
         assert len(requests) == 2
 
     async def test_waits_until_rate_limit_reset(self, make_client, sleeps):
-        # G10: x-ratelimit-reset is a Unix timestamp → wait = reset - now (the fake clock).
+        # X-ratelimit-reset is a Unix timestamp → wait = reset - now (the fake clock).
         handler, _ = scripted(
             httpx.Response(403, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(NOW) + 30)}),
             httpx.Response(200, text="the diff"),
@@ -265,7 +261,7 @@ class TestRateLimits:
         assert sleeps.delays == [0.0]
 
     async def test_reset_too_far_away_fails_fast(self, make_client, sleeps):
-        # G11: don't park a background task for an hour; fail, and let a redelivery retry.
+        # Don't park a background task for an hour; fail, and let a redelivery retry.
         handler, requests = scripted(
             httpx.Response(403, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(NOW) + 3600)}),
         )
@@ -308,11 +304,11 @@ class TestRateLimits:
 class TestPostSafety:
     """A POST (creating a comment) is retried ONLY when it certainly had no effect.
 
-    Otherwise a retry could post the same review twice (Phase 1 Q1).
+    Otherwise a retry could post the same review twice.
     """
 
     async def test_read_timeout_on_post_is_not_retried(self, make_client, sleeps):
-        # G12: GitHub may have saved the comment and only the reply was lost.
+        # GitHub may have saved the comment and only the reply was lost.
         timeout = httpx.ReadTimeout("slow")
         handler, requests = scripted(timeout, httpx.Response(201, json={"html_url": "x"}))
 
@@ -330,7 +326,7 @@ class TestPostSafety:
         ids=["connect-error", "connect-timeout", "pool-timeout"],
     )
     async def test_never_sent_post_is_retried(self, make_client, error):
-        # G13: the request never left this machine, so sending it again can't duplicate it.
+        # The request never left this machine, so sending it again can't duplicate it.
         handler, requests = scripted(error, httpx.Response(201, json={"html_url": "https://github.com/c/1"}))
 
         async with make_client(handler) as gh:
@@ -339,7 +335,7 @@ class TestPostSafety:
         assert len(requests) == 2
 
     async def test_server_error_on_post_is_not_retried(self, make_client):
-        # G14: a 502 can come back AFTER GitHub processed the request.
+        # A 502 can come back AFTER GitHub processed the request.
         handler, requests = scripted(httpx.Response(502), httpx.Response(201, json={"html_url": "x"}))
 
         async with make_client(handler) as gh:
@@ -352,7 +348,6 @@ class TestPostSafety:
 
 class TestBackoff:
     def test_full_jitter_stays_within_the_exponential_ceiling(self):
-        # G16
         gh = GitHubClient(TOKEN, base_delay=1.0, max_delay=30.0, rng=random.Random(42))
 
         for attempt in range(1, 11):
@@ -370,7 +365,6 @@ class TestBackoff:
 
 @pytest.mark.anyio
 async def test_each_retry_is_logged_without_the_token(make_client, caplog):
-    # G17
     caplog.set_level(logging.WARNING, logger="reviewer.ingest.github_client")
     handler, _ = scripted(httpx.Response(502), httpx.Response(502), httpx.Response(200, text="d"))
 
@@ -396,7 +390,7 @@ class FakeGitHubAPI:
 
     Use it as the MockTransport handler. `calls` records (method, path) for each
     request. Set `lose_next_post_reply = True` to make the next POST *succeed*
-    (the comment is stored) but raise ReadTimeout, the Q1 scenario.
+    (the comment is stored) but raise ReadTimeout.
     """
 
     def __init__(self, comments: list[dict] | None = None, *, per_page: int = 100) -> None:
@@ -447,7 +441,6 @@ class TestUpsertComment:
     """One review comment per PR: found by marker AND author, updated (PATCH) or created (POST)."""
 
     async def test_creates_comment_with_marker_when_none_exists(self, make_client):
-        # U1
         api = FakeGitHubAPI()
 
         async with make_client(api) as gh:
@@ -458,7 +451,7 @@ class TestUpsertComment:
         assert api.comments[0]["body"] == f"{COMMENT_MARKER}\nthe review"
 
     async def test_updates_own_comment_instead_of_posting(self, make_client):
-        # U2: the second push of a PR edits the existing review.
+        # The second push of a PR edits the existing review.
         api = FakeGitHubAPI([comment(42, BOT, f"{COMMENT_MARKER}\nold review")])
 
         async with make_client(api) as gh:
@@ -470,7 +463,7 @@ class TestUpsertComment:
         assert url == "https://github.com/c/42"
 
     async def test_marker_in_someone_elses_comment_is_ignored(self, make_client):
-        # U3: anyone can type the invisible marker; we must not edit their comment.
+        # Anyone can type the invisible marker; we must not edit their comment.
         api = FakeGitHubAPI([comment(7, "stranger", f"{COMMENT_MARKER}\nlol")])
 
         async with make_client(api) as gh:
@@ -480,7 +473,7 @@ class TestUpsertComment:
         assert api.methods()[-1] == "POST"
 
     async def test_own_comment_without_marker_is_left_alone(self, make_client):
-        # U4: with a PAT the bot IS you, so your normal comments share its login.
+        # With a PAT the bot IS you, so your normal comments share its login.
         api = FakeGitHubAPI([comment(7, BOT, "a normal human comment")])
 
         async with make_client(api) as gh:
@@ -490,7 +483,6 @@ class TestUpsertComment:
         assert api.methods()[-1] == "POST"
 
     async def test_finds_own_comment_on_a_later_page(self, make_client):
-        # U5
         api = FakeGitHubAPI(
             [comment(1, "a", "x"), comment(2, "b", "y"), comment(3, BOT, f"{COMMENT_MARKER}\nold")],
             per_page=2,
@@ -504,7 +496,6 @@ class TestUpsertComment:
         assert 3 in api.patched
 
     async def test_login_is_fetched_once_per_client(self, make_client):
-        # U6
         api = FakeGitHubAPI()
 
         async with make_client(api) as gh:
@@ -514,7 +505,7 @@ class TestUpsertComment:
         assert api.calls.count(("GET", "/user")) == 1
 
     async def test_stops_listing_after_the_page_cap(self, make_client):
-        # U7: a huge thread can't keep the task paging forever.
+        # A huge thread can't keep the task paging forever.
         many = [comment(i, "someone", "hi") for i in range(github_client.MAX_COMMENT_PAGES + 5)]
         api = FakeGitHubAPI(many, per_page=1)
 
@@ -525,7 +516,7 @@ class TestUpsertComment:
         assert len(list_calls) == github_client.MAX_COMMENT_PAGES
 
     async def test_retry_after_lost_post_reply_updates_instead_of_duplicating(self, make_client):
-        # U8, the Q1 scenario end to end: the POST succeeds on GitHub but the reply
+        # The POST succeeds on GitHub but the reply
         # is lost (ReadTimeout). The client must not blindly re-POST; the next
         # upsert (a redelivery) finds the comment and PATCHes it → still ONE comment.
         api = FakeGitHubAPI()
@@ -544,7 +535,7 @@ class TestUpsertComment:
 
 
 class TestDownloadTarball:
-    """D1: `download_tarball` follows GitHub's redirect, never leaks the token, and enforces the byte cap."""
+    """`download_tarball` follows GitHub's redirect, never leaks the token, and enforces the byte cap."""
 
     SHA = "90b0cdc93e002cd655d651df9133e1e4c1773e4f"
     CODELOAD = "https://codeload.github.com/HR-coding/pr-reviewer-sandbox/legacy.tar.gz/90b0cdc"
@@ -563,7 +554,6 @@ class TestDownloadTarball:
 
     @pytest.mark.anyio
     async def test_follows_the_redirect_and_returns_the_bytes(self, make_client):
-        # D1-G1, G2
         handler, requests = self.redirecting(httpx.Response(200, content=b"TARBALL"))
         async with make_client(handler) as gh:
             data = await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
@@ -576,7 +566,7 @@ class TestDownloadTarball:
 
     @pytest.mark.anyio
     async def test_token_is_not_sent_to_codeload(self, make_client):
-        # D1-G3: the token goes to api.github.com only; httpx drops it on a cross-host redirect.
+        # The token goes to api.github.com only; httpx drops it on a cross-host redirect.
         handler, requests = self.redirecting(httpx.Response(200, content=b"x"))
         async with make_client(handler) as gh:
             await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
@@ -587,7 +577,6 @@ class TestDownloadTarball:
 
     @pytest.mark.anyio
     async def test_declared_size_over_the_cap_is_refused(self, make_client):
-        # D1-G4
         handler, _ = self.redirecting(httpx.Response(200, content=b"x" * 101))
         async with make_client(handler) as gh:
             with pytest.raises(github_client.ResponseTooLargeError, match="101 bytes"):
@@ -595,7 +584,7 @@ class TestDownloadTarball:
 
     @pytest.mark.anyio
     async def test_streamed_size_over_the_cap_is_refused(self, make_client):
-        # D1-G5: no Content-Length (chunked), so only counting the bytes catches it.
+        # No Content-Length (chunked), so only counting the bytes catches it.
         sent: list[int] = []
 
         async def endless():
@@ -611,7 +600,6 @@ class TestDownloadTarball:
 
     @pytest.mark.anyio
     async def test_not_found_raises_github_api_error(self, make_client):
-        # D1-G6
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(404, json={"message": "Not Found"})
 
@@ -623,7 +611,6 @@ class TestDownloadTarball:
 
     @pytest.mark.anyio
     async def test_network_error_raises_github_api_error(self, make_client):
-        # D1-G7
         def handler(request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("boom", request=request)
 

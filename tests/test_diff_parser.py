@@ -194,7 +194,7 @@ class TestTrickyContent:
     """Content lines that look like something else."""
 
     def test_content_starting_with_dashes_or_pluses_is_not_a_header(self):
-        # Q1: "--- drop index" is a REMOVED line "-- drop index", and "+++i" an added "++i".
+        # "--- drop index" is a REMOVED line "-- drop index", and "+++i" an added "++i".
         f = only_file("11_dashdash_and_plusplus_content")
         assert [(line.kind, line.content) for line in all_lines(f)] == [
             ("context", "SELECT 1;"),
