@@ -31,3 +31,10 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
 ]
+
+[tool.pytest.ini_options]
+# Tests marked docker need a docker daemon and network access to PyPI.
+# They are skipped by default; run them with: uv run pytest -m docker
+markers = ["docker: needs a docker daemon (and network for PyPI)"]
+addopts = "-m 'not docker'"
+testpaths = ["tests"]
