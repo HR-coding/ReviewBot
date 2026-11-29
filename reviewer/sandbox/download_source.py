@@ -1,16 +1,8 @@
-"""Run ONE bot-written repro test against a PR's code, inside a locked-down container.
+"""Download a PR's source at one commit and extract it safely.
 
-    run_check(repo, head_sha, test_code) -> CheckResult
-
-Both inputs are hostile: the PR's code, and the test (an LLM wrote it after
-reading attacker-controlled text). Pipeline:
-
-    D1  fetch_source:   download the tarball at head_sha (size cap) → extract_safely
-    D2  stage 1:        install dependencies (network on, binary wheels only)
-    D3  stage 2:        run the test (network off, read-only, no capabilities, limits)
-    E   parse_junit:    pytest's JUnit XML → CheckResult
-
-Only D1 is implemented so far.
+The tarball comes from GitHub but its content is chosen by the PR author, and
+extraction runs on the host, next to our secrets. Every entry is checked
+before anything is written.
 """
 
 import asyncio
@@ -19,60 +11,22 @@ import logging
 import re
 import shutil
 import tarfile
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
-
-from pydantic import BaseModel
 
 from reviewer.ingest.github_client import GitHubClient
+from reviewer.sandbox.data_models import DEFAULT_LIMITS, Limits, SandboxError
 
 logger = logging.getLogger(__name__)
 
-# Both end up in a URL path: validate them, don't trust "it came from the webhook".
+# Both end up in a URL path, so they are validated even though they come from the webhook.
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 
 # Longer names are refused outright: the 2025 tarfile filter bypasses
-# (CVE-2025-4517 and friends) relied on paths longer than PATH_MAX.
+# (CVE-2025-4517 and related) relied on paths longer than PATH_MAX.
 MAX_PATH_LENGTH = 1024
 
-
-@dataclass(frozen=True, slots=True)
-class Limits:
-    """Resource caps for one run_check. D3 adds the container limits (memory, CPU, pids, timeout)."""
-
-    max_tarball_bytes: int = 50 * 1024 * 1024  # compressed download
-    max_unpacked_bytes: int = 200 * 1024 * 1024  # sum of file sizes after extraction (gzip bombs)
-    max_files: int = 20_000  # archive entries, checked while reading (no huge member lists)
-
-
-DEFAULT_LIMITS = Limits()
-
-
-class Failure(BaseModel):
-    """One failing test from the JUnit report (filled in by E)."""
-
-    name: str
-    message: str
-    trace: str  # truncated
-
-
-class CheckResult(BaseModel):
-    """What run_check returns; travels as JSON over MCP in Phase 3."""
-
-    status: Literal["failed", "passed", "error", "timeout"]
-    passed: int
-    failed: int
-    errors: int
-    skipped: int
-    failures: list[Failure]
-    duration_s: float
-    output_tail: str  # last ~2 KB of container output, for debugging "error"
-
-
-class SandboxError(Exception):
-    """run_check could not set up or run the sandbox (not a test result)."""
+MAX_SYMLINK_HOPS = 40  # like the kernel's limit: deeper chains are treated as a loop
 
 
 class UnsafeArchiveError(SandboxError):
@@ -80,12 +34,13 @@ class UnsafeArchiveError(SandboxError):
 
 
 async def fetch_source(repo: str, head_sha: str, dest: Path, *, gh: GitHubClient, limits: Limits = DEFAULT_LIMITS) -> Path:
-    """Download `repo` at `head_sha` and extract it safely into the empty directory `dest`.
+    """Download `repo` at `head_sha` and extract it into the empty directory `dest`.
 
-    The download runs on the HOST with the token; the container never sees the
-    token. Extraction is CPU work in tarfile, so it runs in a thread to keep the
-    event loop free. Raises ValueError for a bad repo/sha, GitHubAPIError
-    (incl. ResponseTooLargeError) for the download, UnsafeArchiveError for the archive.
+    The download runs on the host with the token; containers never see the
+    token. Extraction is CPU work, so it runs in a thread to keep the event loop free.
+
+    Raises ValueError for a bad repo or sha, GitHubAPIError (including
+    ResponseTooLargeError) for the download, and UnsafeArchiveError for the archive.
     """
     if not _REPO.match(repo):
         raise ValueError(f"not an owner/name repo: {repo!r}")
@@ -98,20 +53,19 @@ async def fetch_source(repo: str, head_sha: str, dest: Path, *, gh: GitHubClient
 
 
 def extract_safely(archive: bytes, dest: Path, *, limits: Limits = DEFAULT_LIMITS) -> Path:
-    """Extract a GitHub tarball into the empty directory `dest`, stripping its top-level directory.
+    """Extract a GitHub tarball into the empty directory `dest`, without its top-level directory.
 
     GitHub puts everything under one directory (`owner-repo-<sha7>/`); its
-    contents land directly in `dest`. All or nothing: every member is checked
-    BEFORE anything is written, and if extraction still fails, `dest` is emptied.
+    contents land directly in `dest`. All or nothing: every entry is checked
+    before anything is written, and if extraction still fails, `dest` is emptied.
 
-    Defence in depth, because the archive is attacker-controlled:
-    1. Our own checks, on the names only (no disk access), so they hold on any
-       Python version: one top-level directory, no absolute or `..` paths,
-       no duplicate names, nothing written THROUGH a symlink, bounded path
-       length, and every symlink resolved through the archive's whole symlink
-       table must stay inside (catches link chains in any order).
+    Three layers, because the archive is attacker-controlled:
+    1. Our own checks on the names only, so they hold on any Python version:
+       one top-level directory, no absolute or `..` paths, no duplicate names,
+       nothing written through a symlink, bounded path length, and every
+       symlink, resolved through the archive's whole symlink table, stays inside.
     2. tarfile's "data" filter (also refuses device files and strips setuid bits),
-       run twice: on every member up front, then again by extractall itself.
+       run on every entry up front and again by extractall itself.
     3. Caps on entry count and unpacked size, checked while reading.
     """
     if not dest.is_dir():
@@ -136,7 +90,7 @@ def extract_safely(archive: bytes, dest: Path, *, limits: Limits = DEFAULT_LIMIT
 
 
 def _checked_members(tar: tarfile.TarFile, dest: Path, limits: Limits) -> list[tarfile.TarInfo]:
-    """Every member, renamed without the top-level directory, after all checks. Raises UnsafeArchiveError."""
+    """Every entry, renamed without the top-level directory, after all checks. Raises UnsafeArchiveError."""
     selected: list[tarfile.TarInfo] = []
     symlinks: dict[str, str] = {}  # link path → its target, both without the prefix
     seen: set[str] = set()
@@ -163,13 +117,13 @@ def _checked_members(tar: tarfile.TarFile, dest: Path, limits: Limits) -> list[t
         _check_path(rest, member.name)
 
         # A second entry with the same name would overwrite the first, and if
-        # the first is a symlink, the write FOLLOWS it. Git never needs duplicates.
+        # the first is a symlink, the write follows it. Git never needs duplicates.
         if rest in seen:
             raise UnsafeArchiveError(f"{member.name!r} appears twice in the archive")
         seen.add(rest)
 
-        # Writing INTO a path that an earlier member declared as a symlink is how
-        # link-chain escapes work. Real repos don't need it, so refuse it.
+        # Writing into a path that an earlier entry declared as a symlink is how
+        # link-chain escapes work. Real repos don't need it, so it is refused.
         parts = rest.split("/")
         for i in range(1, len(parts)):
             if "/".join(parts[:i]) in symlinks:
@@ -178,7 +132,7 @@ def _checked_members(tar: tarfile.TarFile, dest: Path, limits: Limits) -> list[t
         if member.issym():
             if member.linkname.startswith("/"):
                 raise UnsafeArchiveError(f"symlink {member.name!r} is absolute: {member.linkname!r}")
-            symlinks[rest] = member.linkname  # resolved against ALL links once every member is read
+            symlinks[rest] = member.linkname  # resolved against all links once every entry is read
         elif member.islnk():
             # A hard link's target is an archive path, so it carries the prefix too.
             link_top, _, link_rest = member.linkname.partition("/")
@@ -210,15 +164,12 @@ def _checked_members(tar: tarfile.TarFile, dest: Path, limits: Limits) -> list[t
     return selected
 
 
-MAX_SYMLINK_HOPS = 40  # like the kernel's limit: deeper chains are treated as a loop
-
-
 def _resolves_inside(link: str, symlinks: dict[str, str]) -> bool:
-    """Resolve `link` virtually (no disk access) through the archive's own symlinks; False if it leaves the root.
+    """Resolve `link` through the archive's own symlinks, without touching the disk; False if it leaves the root.
 
     Walks the path one component at a time like the kernel does: `..` pops a
-    component (popping past the root = escape), and a component that is itself
-    a symlink is replaced by that link's target, relative to the link's directory.
+    component (popping past the root is an escape), and a component that is
+    itself a symlink is replaced by that link's target, relative to the link's directory.
     """
     current: list[str] = link.split("/")[:-1]  # the link's directory
     pending: list[str] = symlinks[link].split("/")
@@ -261,10 +212,3 @@ def _empty(dest: Path) -> None:
             shutil.rmtree(child)
         else:
             child.unlink()
-
-
-async def run_check(
-    repo: str, head_sha: str, test_code: str, *, gh: GitHubClient, limits: Limits = DEFAULT_LIMITS
-) -> CheckResult:
-    """D2-D3 (next): fetch_source → install → run the test in the sandbox → parse_junit."""
-    raise NotImplementedError("run_check needs D2 (install) and D3 (locked-down test run)")

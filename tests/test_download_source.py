@@ -1,9 +1,9 @@
-"""D1: fetching and safely extracting a PR's source (reviewer/sandbox/runner.py). No Docker needed.
+"""Fetching and safely extracting a PR's source (reviewer/sandbox/download_source.py). No Docker needed.
 
 The tarball is attacker-controlled, so most tests build a MALICIOUS archive in
 memory and check two things: extract_safely raises UnsafeArchiveError, and
 nothing was written anywhere (not outside `dest`, and not inside it either:
-extraction is all or nothing). X5 uses a real `git archive` tarball, which has
+extraction is all or nothing). One test uses a real `git archive` tarball, which has
 the same layout as GitHub's (one `owner-repo-<sha7>/` top directory plus a pax
 global header holding the commit id).
 """
@@ -19,7 +19,8 @@ import httpx
 import pytest
 
 from reviewer.ingest.github_client import GitHubClient
-from reviewer.sandbox.runner import Limits, UnsafeArchiveError, extract_safely, fetch_source
+from reviewer.sandbox.data_models import Limits
+from reviewer.sandbox.download_source import UnsafeArchiveError, extract_safely, fetch_source
 
 TOP = "HR-coding-pr-reviewer-sandbox-90b0cdc"
 SHA = "90b0cdc93e002cd655d651df9133e1e4c1773e4f"
@@ -76,24 +77,23 @@ def assert_rejected(archive: bytes, dest: Path, match: str, **kwargs) -> None:
 
 
 class TestPathEscapes:
-    """X1-X3: every way an entry can try to land outside `dest`."""
+    """Every way an entry can try to land outside `dest`."""
 
     @pytest.mark.parametrize(
         "name",
         ["../evil.py", f"{TOP}/../../evil.py", f"{TOP}/a/../../../evil.py"],
     )
     def test_dotdot_paths(self, dest, name):
-        # X1: outside the top directory, or climbing out of it.
+        # Outside the top directory, or climbing out of it.
         assert_rejected(make_tar(("dir", f"{TOP}/", None), ("file", name, b"x")), dest, "outside|'\\.\\.'")
 
     @pytest.mark.parametrize("name", ["/etc/evil", f"/{TOP}/evil"])
     def test_absolute_paths(self, dest, name):
-        # X2
         assert_rejected(make_tar(("dir", f"{TOP}/", None), ("file", name, b"x")), dest, "outside|unsafe")
 
     @pytest.mark.parametrize("target", ["/etc/passwd", "../../outside", "../.."])
     def test_symlink_pointing_outside(self, dest, target):
-        # X3: from the top level, ".." already leaves dest. Either layer may refuse it
+        # From the top level, ".." already leaves dest. Either layer may refuse it
         # first (our check, or tarfile's data filter): both must, and one is enough.
         assert_rejected(
             make_tar(("dir", f"{TOP}/", None), ("sym", f"{TOP}/link", target)), dest, "symlink|outside the destination"
@@ -166,7 +166,7 @@ class TestArchiveShape:
 
 
 class TestLimits:
-    """X4: caps checked while reading, before anything is written."""
+    """Caps checked while reading, before anything is written."""
 
     def test_too_many_entries(self, dest):
         files = [("file", f"{TOP}/f{i}", b"x") for i in range(10)]
@@ -211,7 +211,7 @@ class TestGoodArchives:
 
     @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
     def test_real_git_archive(self, dest, tmp_path):
-        # X5: same layout as GitHub's tarball (prefix dir + pax global header).
+        # Same layout as GitHub's tarball (prefix dir + pax global header).
         repo = tmp_path / "repo"
         repo.mkdir()
         (repo / "pkg").mkdir()
