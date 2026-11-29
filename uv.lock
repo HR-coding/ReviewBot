@@ -423,6 +423,7 @@ dependencies = [
     { name = "google-genai" },
     { name = "httpx" },
     { name = "httpx2" },
+    { name = "packaging" },
     { name = "pydantic-settings" },
     { name = "uvicorn" },
 ]
@@ -440,6 +441,7 @@ requires-dist = [
     { name = "google-genai", specifier = ">=3.6.1" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "httpx2", specifier = ">=2.16.2" },
+    { name = "packaging", specifier = ">=24" },
     { name = "pydantic-settings", specifier = ">=2.16.3" },
     { name = "uvicorn", specifier = ">=0.54.0" },
 ]
