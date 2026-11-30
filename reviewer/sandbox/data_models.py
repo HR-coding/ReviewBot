@@ -35,6 +35,8 @@ class Limits:
 
 DEFAULT_LIMITS = Limits()
 
+CheckStatus = Literal["failed", "passed", "error", "timeout"]
+
 
 class Failure(BaseModel):
     """One failing test from the JUnit report."""
@@ -54,7 +56,7 @@ class CheckResult(BaseModel):
         timeout  the test was killed after the time limit
     """
 
-    status: Literal["failed", "passed", "error", "timeout"]
+    status: CheckStatus
     passed: int
     failed: int
     errors: int

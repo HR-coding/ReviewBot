@@ -8,7 +8,7 @@ reading attacker-controlled text). The steps, each in its own module:
     download_source.py       download the tarball at head_sha and extract it safely
     install_dependencies.py  install the PR's dependencies (network on, binary wheels only)
     run_repro_test.py        run the test (network off, read-only, no capabilities, limits)
-    parse_junit.py           turn pytest's JUnit XML report into counts and failures
+    parse_junit.py           turn pytest's JUnit XML report into counts and failures (untrusted)
     docker_helpers.py        Docker settings and cleanup shared by both containers
     data_models.py           limits, results and the base error
 
@@ -25,8 +25,9 @@ from pathlib import Path
 from reviewer.ingest.github_client import GitHubAPIError, GitHubClient
 from reviewer.sandbox.docker_helpers import SANDBOX_IMAGE, remove_tree
 from reviewer.sandbox.install_dependencies import install_deps
-from reviewer.sandbox.data_models import DEFAULT_LIMITS, CheckResult, Limits, SandboxError
-from reviewer.sandbox.run_repro_test import InvalidTestError, RawRun, prepare_check_dirs, run_test
+from reviewer.sandbox.data_models import DEFAULT_LIMITS, CheckResult, CheckStatus, Limits, SandboxError
+from reviewer.sandbox.parse_junit import InvalidReportError, JUnitReport, parse_junit
+from reviewer.sandbox.run_repro_test import TEST_FILE, InvalidTestError, RawRun, prepare_check_dirs, run_test
 from reviewer.sandbox.download_source import fetch_source
 
 logger = logging.getLogger(__name__)
@@ -109,34 +110,68 @@ async def run_check(
 
 
 def _interpret(raw: RawRun, limits: Limits) -> CheckResult:
-    """Turn the raw container outcome into a CheckResult.
+    """Turn the raw container outcome and its JUnit report into a CheckResult.
 
-    Only exit code 1 (tests ran, some failed) can become "failed", which means
-    the bug is confirmed. Anything that stopped the test from finishing says
-    nothing about the bug, so it is "error" or "timeout".
+    "failed" means the bug is confirmed, so it needs all of these:
+    - pytest exited with 1 (tests ran, some failed);
+    - the report parses, and lists at least one failure and no errors;
+    - every failure is the test's own check failing (an assertion, pytest.fail
+      or pytest.raises) inside the test file, not a crash such as a NameError.
+      An exception escaping from the PR's code counts as a crash too, even an
+      AssertionError: a missing dependency or a wrong call can raise there as
+      well. To confirm a "crashes on X" bug, the test catches the exception and
+      calls pytest.fail.
 
-    The counts stay 0 until the JUnit report is parsed.
+    "passed" needs exit code 0 and at least one test that ran and passed.
+    Anything else says nothing about the bug, so it is "error" or "timeout".
+    When the exit code and the report disagree, the run was broken or tampered
+    with, which is also "error".
     """
     if raw.timed_out:
-        status, note = "timeout", f"killed after {limits.timeout} s"
-    elif raw.oom_killed:
-        status, note = "error", f"out of memory (limit {limits.memory})"
-    elif raw.exit_code == 0:
-        status, note = "passed", ""
-    elif raw.exit_code == 1:
-        status, note = "failed", ""
+        return _result("timeout", raw, f"killed after {limits.timeout} s")
+    if raw.oom_killed:
+        return _result("error", raw, f"out of memory (limit {limits.memory})")
+
+    report: JUnitReport | None = None
+    problem = ""
+    if raw.junit is None:
+        problem = "no JUnit report"
     else:
-        # 2 interrupted, 3 internal error, 4 usage error, 5 no tests collected,
-        # 137 killed (SIGKILL), anything else: the test never produced a verdict.
-        status, note = "error", f"pytest exit code {raw.exit_code}"
+        try:
+            report = parse_junit(raw.junit, test_file=TEST_FILE)
+        except InvalidReportError as err:
+            problem = str(err)
+
+    if raw.exit_code not in (0, 1):
+        # 2 interrupted (e.g. an import error while collecting), 3 internal error,
+        # 4 usage error, 5 no tests collected, 137 killed: no verdict was produced.
+        return _result("error", raw, f"pytest exit code {raw.exit_code}", report)
+    if report is None:
+        return _result("error", raw, problem)
+
+    if raw.exit_code == 0:
+        if report.failed or report.errors:
+            return _result("error", raw, "exit code 0, but the report lists failures", report)
+        if report.passed == 0:
+            return _result("error", raw, "no test ran (all skipped or none found)", report)
+        return _result("passed", raw, "", report)
+
+    if report.failed == 0 and report.errors == 0:
+        return _result("error", raw, "exit code 1, but the report lists no failures", report)
+    if report.errors or report.verdict_failures < report.failed:
+        return _result("error", raw, "the test itself is broken: it crashed instead of checking", report)
+    return _result("failed", raw, "", report)
+
+
+def _result(status: CheckStatus, raw: RawRun, note: str, report: JUnitReport | None = None) -> CheckResult:
     tail = f"[{note}]\n{raw.output_tail}" if note else raw.output_tail
     return CheckResult(
         status=status,
-        passed=0,
-        failed=0,
-        errors=0,
-        skipped=0,
-        failures=[],
+        passed=report.passed if report else 0,
+        failed=report.failed if report else 0,
+        errors=report.errors if report else 0,
+        skipped=report.skipped if report else 0,
+        failures=report.failures if report else [],
         duration_s=round(raw.duration_s, 2),
         output_tail=tail[-2048:],
     )
