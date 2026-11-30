@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="1" failures="5" skipped="1" tests="8" time="0.025" timestamp="2026-11-29T11:46:47.141190+00:00" hostname="64ed53e83744"><testcase classname="test_repro" name="test_pass" time="0.000" /><testcase classname="test_repro" name="test_assert" time="0.000"><failure message="assert [1, 2] == [1, 2, 3]&#10;  &#10;  Right contains one more item: 3&#10;  Use -v to get more diff">def test_assert():
+&gt;       assert [1, 2] == [1, 2, 3]
+E       assert [1, 2] == [1, 2, 3]
+E         
+E         Right contains one more item: 3
+E         Use -v to get more diff
+
+test_repro.py:5: AssertionError</failure></testcase><testcase classname="test_repro" name="test_raise_assertion" time="0.000"><failure message="AssertionError: custom message">def test_raise_assertion():
+&gt;       raise AssertionError("custom message")
+E       AssertionError: custom message
+
+test_repro.py:7: AssertionError</failure></testcase><testcase classname="test_repro" name="test_nameerror" time="0.000"><failure message="NameError: name 'undefined_name' is not defined">def test_nameerror():
+&gt;       undefined_name
+E       NameError: name 'undefined_name' is not defined
+
+test_repro.py:9: NameError</failure></testcase><testcase classname="test_repro" name="test_raises_ctx" time="0.000"><failure message="Failed: DID NOT RAISE ValueError">def test_raises_ctx():
+&gt;       with pytest.raises(ValueError):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ValueError
+
+test_repro.py:11: Failed</failure></testcase><testcase classname="test_repro" name="test_pytest_fail" time="0.000"><failure message="Failed: explicit failure">def test_pytest_fail():
+&gt;       pytest.fail("explicit failure")
+E       Failed: explicit failure
+
+test_repro.py:14: Failed</failure></testcase><testcase classname="test_repro" name="test_skip" time="0.000"><skipped type="pytest.skip" message="nope">/check/test_repro.py:15: nope</skipped></testcase><testcase classname="test_repro" name="test_setup_error" time="0.000"><error message="failed on setup with &quot;RuntimeError: fixture broke&quot;">@pytest.fixture
+    def broken():
+&gt;       raise RuntimeError("fixture broke")
+E       RuntimeError: fixture broke
+
+test_repro.py:20: RuntimeError</error></testcase></testsuite></testsuites>

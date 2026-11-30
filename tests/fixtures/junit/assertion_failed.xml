@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="1" time="0.017" timestamp="2026-11-29T11:46:44.862564+00:00" hostname="aa49dbce8f04"><testcase classname="test_repro" name="test_includes_the_last_window" time="0.000"><failure message="assert [1.5, 2.5] == [1.5, 2.5, 3.5]&#10;  &#10;  Right contains one more item: 3.5&#10;  Use -v to get more diff">def test_includes_the_last_window():
+&gt;       assert moving_average([1.0, 2.0, 3.0, 4.0], 2) == [1.5, 2.5, 3.5]
+E       assert [1.5, 2.5] == [1.5, 2.5, 3.5]
+E         
+E         Right contains one more item: 3.5
+E         Use -v to get more diff
+
+test_repro.py:3: AssertionError</failure></testcase></testsuite></testsuites>

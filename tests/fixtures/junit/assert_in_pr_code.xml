@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="1" time="0.019" timestamp="2026-11-29T11:46:45.436047+00:00" hostname="0a116a2d228b"><testcase classname="test_repro" name="test_empty_mean_is_zero" time="0.000"><failure message="AssertionError: values must not be empty">def test_empty_mean_is_zero():
+&gt;       assert checked_mean([]) == 0
+               ^^^^^^^^^^^^^^^^
+
+test_repro.py:3: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+values = []
+
+    def checked_mean(values):
+&gt;       assert values, 'values must not be empty'
+               ^^^^^^
+E       AssertionError: values must not be empty
+
+/work/stats.py:5: AssertionError</failure></testcase></testsuite></testsuites>
