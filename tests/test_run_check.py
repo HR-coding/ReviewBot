@@ -89,33 +89,67 @@ class TestReadJunit:
         assert _read_junit(tmp_path / "junit.xml", 1024) == b"x" * 1024
 
 
+JUNIT_DIR = Path(__file__).parent / "fixtures" / "junit"
+
+
+def junit(name: str) -> bytes:
+    return (JUNIT_DIR / f"{name}.xml").read_bytes()
+
+
 class TestInterpret:
-    """Only exit code 1 may become "failed" (= bug confirmed)."""
+    """"failed" (= bug confirmed) needs exit code 1 AND a report whose failures are all the test's own checks."""
 
     @staticmethod
-    def raw(exit_code=None, timed_out=False, oom_killed=False) -> RawRun:
-        return RawRun(exit_code, timed_out, oom_killed, 1.234, "tail", None)
+    def raw(exit_code=None, timed_out=False, oom_killed=False, junit_xml: bytes | None = None) -> RawRun:
+        return RawRun(exit_code, timed_out, oom_killed, 1.234, "tail", junit_xml)
 
     @pytest.mark.parametrize(
-        ("raw_kwargs", "status"),
+        ("exit_code", "report", "status", "note"),
         [
-            ({"exit_code": 0}, "passed"),
-            ({"exit_code": 1}, "failed"),
-            ({"exit_code": 2}, "error"),  # interrupted (e.g. an import error during collection)
-            ({"exit_code": 5}, "error"),  # no tests collected
-            ({"exit_code": 137}, "error"),  # SIGKILL from inside
-            ({"timed_out": True}, "timeout"),
-            ({"exit_code": 137, "oom_killed": True}, "error"),
-            ({"exit_code": 1, "oom_killed": True}, "error"),  # OOM wins over a failure exit code
+            (0, "passed", "passed", None),
+            (1, "assertion_failed", "failed", None),
+            # a crash in the PR's code, or in the test itself, proves nothing
+            (1, "assert_in_pr_code", "error", "the test itself is broken"),
+            (1, "mixed", "error", "the test itself is broken"),
+            # no verdict was produced
+            (2, "collection_error", "error", "pytest exit code 2"),
+            (0, "all_skipped", "error", "no test ran"),
+            (5, None, "error", "pytest exit code 5"),
+            (137, None, "error", "pytest exit code 137"),
+            # the exit code and the report must agree
+            (0, "assertion_failed", "error", "exit code 0, but the report lists failures"),
+            (1, "passed", "error", "exit code 1, but the report lists no failures"),
+            # the report is missing or unusable
+            (0, None, "error", "no JUnit report"),
+            (1, None, "error", "no JUnit report"),
         ],
     )
-    def test_status(self, raw_kwargs, status):
-        assert _interpret(self.raw(**raw_kwargs), Limits()).status == status
+    def test_status(self, exit_code, report, status, note):
+        result = _interpret(self.raw(exit_code, junit_xml=junit(report) if report else None), Limits())
+        assert result.status == status
+        if note:
+            assert result.output_tail.startswith(f"[{note}")
 
-    def test_reason_is_in_the_tail(self):
-        result = _interpret(self.raw(exit_code=137, oom_killed=True), Limits(memory="128m"))
-        assert result.output_tail.startswith("[out of memory (limit 128m)]")
+    def test_unparseable_report(self):
+        result = _interpret(self.raw(1, junit_xml=b"<!DOCTYPE x><testsuites/>"), Limits())
+        assert result.status == "error" and "cannot parse" in result.output_tail
+
+    def test_timeout_and_oom_win(self):
+        assert _interpret(self.raw(timed_out=True), Limits()).status == "timeout"
+        oom = _interpret(self.raw(1, oom_killed=True, junit_xml=junit("assertion_failed")), Limits(memory="128m"))
+        assert oom.status == "error"
+        assert oom.output_tail.startswith("[out of memory (limit 128m)]")
+
+    def test_counts_and_failures_come_from_the_report(self):
+        result = _interpret(self.raw(1, junit_xml=junit("assertion_failed")), Limits())
+        assert (result.passed, result.failed, result.errors, result.skipped) == (0, 1, 0, 0)
+        assert result.failures[0].message.startswith("assert [1.5, 2.5] == [1.5, 2.5, 3.5]")
         assert result.duration_s == 1.23
+
+    def test_error_keeps_the_failures_for_context(self):
+        result = _interpret(self.raw(2, junit_xml=junit("collection_error")), Limits())
+        assert result.errors == 1
+        assert "not_a_module" in result.failures[0].trace
 
 
 def _docker_ready() -> bool:
@@ -368,7 +402,10 @@ class TestRunCheckOnPR1:
         )
         result = await run_check(PR1_REPO, PR1_HEAD, test, gh=gh)
         assert result.status == "failed", result.output_tail
-        assert "[1.5, 2.5] == [1.5, 2.5, 3.5]" in result.output_tail
+        assert (result.passed, result.failed, result.errors, result.skipped) == (0, 1, 0, 0)
+        assert result.failures[0].name == "test_repro::test_includes_the_last_window"
+        assert result.failures[0].message.startswith("assert [1.5, 2.5] == [1.5, 2.5, 3.5]")
+        print(result.model_dump_json(indent=2))  # the structured JSON a caller receives
 
     @pytest.mark.anyio
     async def test_correct_behaviour_passes(self, gh):
