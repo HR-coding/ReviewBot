@@ -4,6 +4,7 @@ import contextlib
 import logging
 import shutil
 import stat
+from datetime import datetime, timezone
 from pathlib import Path
 
 import docker
@@ -18,6 +19,9 @@ SANDBOX_USER = "10001:10001"
 
 # Every sandbox container carries this label, so leftovers can be found and removed.
 SANDBOX_LABELS = {"pr-reviewer": "sandbox"}
+
+# A labelled container this old is a leftover: none of ours runs for more than a few minutes.
+STALE_CONTAINER_AGE_S = 3600
 
 # Prefix for a container command: sets umask 000, then execs the rest.
 # "$@" passes the arguments after "sh" to exec unchanged; the shell parses none of them.
@@ -98,17 +102,26 @@ def remove_tree(path: Path, *, image: str = SANDBOX_IMAGE) -> None:
         logger.error("Could not delete %s; remove it by hand", path)
 
 
-def remove_stale_containers() -> int:
-    """Remove every sandbox container left behind (e.g. by a crash). Call it at startup. Returns how many."""
+def remove_stale_containers(*, max_age_s: float = STALE_CONTAINER_AGE_S) -> int:
+    """Remove sandbox containers older than `max_age_s`, left behind by a crash. Returns how many.
+
+    Call it at startup. Only old containers are removed: another server on this
+    machine may be running a test right now, and every container we start is
+    killed long before it reaches this age (install 300 s, test 120 s).
+    """
     try:
         client = docker.from_env()
     except DockerException as err:
         logger.warning("Cannot check for stale sandbox containers: %s", err)
         return 0
     removed = 0
+    now = datetime.now(timezone.utc)
     try:
         label = ",".join(f"{k}={v}" for k, v in SANDBOX_LABELS.items())
         for container in client.containers.list(all=True, filters={"label": label}):
+            created = datetime.fromisoformat(container.attrs["Created"])
+            if (now - created).total_seconds() < max_age_s:
+                continue
             with contextlib.suppress(DockerException):
                 container.remove(force=True)
                 removed += 1

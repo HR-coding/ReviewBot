@@ -6,6 +6,7 @@ skipped by default. Run them with:
     uv run pytest -m docker tests/test_run_check.py
 """
 
+import contextlib
 import os
 import shutil
 import stat
@@ -13,6 +14,7 @@ import textwrap
 from pathlib import Path
 
 import docker
+from docker.errors import NotFound
 import pytest
 
 from reviewer.sandbox.docker_helpers import SANDBOX_IMAGE, SANDBOX_LABELS, remove_stale_containers, remove_tree
@@ -349,14 +351,22 @@ class TestRunTest:
         remove_tree(root)
         assert not root.exists()
 
-    def test_stale_containers_are_removed(self):
+    def test_stale_containers_are_removed_but_recent_ones_kept(self):
         client = docker.from_env()
-        client.containers.run(SANDBOX_IMAGE, ["sleep", "300"], detach=True, labels=SANDBOX_LABELS, network_mode="none")
+        container = client.containers.run(
+            SANDBOX_IMAGE, ["sleep", "300"], detach=True, labels=SANDBOX_LABELS, network_mode="none"
+        )
+        label = ",".join(f"{k}={v}" for k, v in SANDBOX_LABELS.items())
         try:
-            assert remove_stale_containers() >= 1
-            label = ",".join(f"{k}={v}" for k, v in SANDBOX_LABELS.items())
+            # Just started: it could be another server's running test.
+            remove_stale_containers()
+            assert container.id in [c.id for c in client.containers.list(all=True, filters={"label": label})]
+
+            assert remove_stale_containers(max_age_s=0) >= 1
             assert client.containers.list(all=True, filters={"label": label}) == []
         finally:
+            with contextlib.suppress(NotFound):
+                container.remove(force=True)
             client.close()
 
     @pytest.mark.anyio
