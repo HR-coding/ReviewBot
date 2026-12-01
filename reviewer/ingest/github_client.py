@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 import logging
 import random
+import re
 import time
 
 import httpx
@@ -23,6 +24,16 @@ RETRYABLE_SERVER_ERRORS = (500, 502, 503, 504)
 # Network errors raised before the request was sent, so retrying can't
 # duplicate anything, even for POST.
 NEVER_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+# "owner/name" goes into URL paths, so only GitHub's own characters are allowed.
+# Owners have no dots; a name may (".github"), but "." and ".." would let httpx
+# normalise "/repos/../x" into "/x", a path outside /repos/.
+_REPO = re.compile(r"^[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}$")
+
+
+def is_valid_repo(repo: str) -> bool:
+    """True if `repo` is a GitHub "owner/name" that is safe to put in an API path."""
+    return bool(_REPO.match(repo)) and repo.split("/")[1] not in (".", "..")
 
 
 class GitHubAPIError(Exception):

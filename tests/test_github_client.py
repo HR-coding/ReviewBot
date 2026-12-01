@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from reviewer.ingest import github_client
-from reviewer.ingest.github_client import COMMENT_MARKER, GitHubAPIError, GitHubClient
+from reviewer.ingest.github_client import COMMENT_MARKER, GitHubAPIError, GitHubClient, is_valid_repo
 
 TOKEN = "ghp_TEST_SECRET_123"
 NOW = 1_700_000_000.0  # the fake wall clock (Unix time) every client in this file sees
@@ -618,3 +618,27 @@ class TestDownloadTarball:
             with pytest.raises(GitHubAPIError) as info:
                 await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
         assert isinstance(info.value.__cause__, httpx.ConnectError)
+
+
+class TestIsValidRepo:
+    @pytest.mark.parametrize("repo", ["HR-coding/pr-reviewer-sandbox", "a/b", "org/.github", "o/name_with.dots-1"])
+    def test_valid(self, repo):
+        assert is_valid_repo(repo)
+
+    @pytest.mark.parametrize(
+        "repo",
+        [
+            "../x",  # "/repos/../x/pulls/1" would be normalised to "/x/pulls/1"
+            "owner/..",
+            "owner/.",
+            "./x",
+            "owner",
+            "owner/name/pulls",
+            "owner/na me",
+            "owner/name?x=1",
+            "",
+            "o" * 40 + "/name",  # owners are at most 39 characters
+        ],
+    )
+    def test_invalid(self, repo):
+        assert not is_valid_repo(repo)

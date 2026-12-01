@@ -247,6 +247,8 @@ class TestFetchSource:
             ("HR-coding/pr-reviewer-sandbox", "90b0cdc", "40-character"),  # short sha
             ("HR-coding/pr-reviewer-sandbox", "../../user", "40-character"),  # path injection
             ("HR-coding/pr-reviewer-sandbox/../x", SHA, "owner/name"),
+            ("../x", SHA, "owner/name"),  # one slash, but ".." would leave /repos/
+            ("owner/..", SHA, "owner/name"),
         ],
     )
     async def test_bad_repo_or_sha_never_reaches_github(self, dest, repo, sha, match):

@@ -13,13 +13,12 @@ import shutil
 import tarfile
 from pathlib import Path
 
-from reviewer.ingest.github_client import GitHubClient
+from reviewer.ingest.github_client import GitHubClient, is_valid_repo
 from reviewer.sandbox.data_models import DEFAULT_LIMITS, Limits, SandboxError
 
 logger = logging.getLogger(__name__)
 
 # Both end up in a URL path, so they are validated even though they come from the webhook.
-_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 
 # Longer names are refused outright: the 2025 tarfile filter bypasses
@@ -42,7 +41,7 @@ async def fetch_source(repo: str, head_sha: str, dest: Path, *, gh: GitHubClient
     Raises ValueError for a bad repo or sha, GitHubAPIError (including
     ResponseTooLargeError) for the download, and UnsafeArchiveError for the archive.
     """
-    if not _REPO.match(repo):
+    if not is_valid_repo(repo):
         raise ValueError(f"not an owner/name repo: {repo!r}")
     if not _SHA.match(head_sha):
         raise ValueError(f"not a full 40-character commit sha: {head_sha!r}")
