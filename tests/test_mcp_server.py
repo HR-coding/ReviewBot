@@ -5,6 +5,7 @@ production, with a GitHub client on a fake transport, a temporary working
 directory, and no Docker.
 """
 
+import base64
 from pathlib import Path
 
 import httpx
@@ -13,7 +14,9 @@ import pytest
 from mcp import Client
 from mcp.server.mcpserver import Context
 from reviewer.github import GitHubClient
-from reviewer.mcp_server.server import AppContext, create_server
+from reviewer.mcp_server.context import AppContext
+from reviewer.mcp_server.github_tools import MAX_FILE_BYTES
+from reviewer.mcp_server.server import create_server
 from reviewer.sandbox.data_models import SandboxError
 from reviewer.sandbox.work_dir import LOCK_FILE
 
@@ -94,6 +97,120 @@ class TestGetPRDiff:
             result = await client.call_tool("get_pr_diff", {"repo": "owner/name", "pr_number": 99})
         assert result.is_error
         assert "could not fetch the diff of owner/name#99" in result.content[0].text  # type: ignore[union-attr]
+
+
+SHA = "90b0cdc93e002cd655d651df9133e1e4c1773e4f"
+FIVE_LINES = b"one\ntwo\nthree\nfour\nfive\n"
+
+
+def serving_file(data: bytes):
+    """A contents-API handler that answers with `data` as a file."""
+    body = {"type": "file", "size": len(data), "encoding": "base64", "content": base64.b64encode(data).decode()}
+    return lambda _request: httpx.Response(200, json=body)
+
+
+def text_of(result) -> str:
+    return result.content[0].text  # type: ignore[union-attr]
+
+
+@pytest.mark.anyio
+class TestGetFileContent:
+    async def read(self, handler, requests, base, **arguments):
+        server = make_server(handler, requests, base)
+        arguments = {"repo": "owner/name", "head_sha": SHA, "path": "stats.py", **arguments}
+        async with Client(server, raise_exceptions=True) as client:
+            return await client.call_tool("get_file_content", arguments)
+
+    async def test_schema(self, server):
+        async with Client(server, raise_exceptions=True) as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        tool = tools["get_file_content"]
+        assert set(tool.input_schema["properties"]) == {"repo", "head_sha", "path", "start_line", "end_line"}
+        assert set(tool.input_schema["required"]) == {"repo", "head_sha", "path"}
+        assert "relative to the repository root" in tool.input_schema["properties"]["path"]["description"]
+        assert tool.output_schema is None  # the text is sent once
+
+    async def test_returns_the_file_at_the_commit(self, requests, base):
+        result = await self.read(serving_file(FIVE_LINES), requests, base)
+        assert not result.is_error
+        assert text_of(result) == FIVE_LINES.decode()
+        assert requests[0].url.path == "/repos/owner/name/contents/stats.py"
+        assert requests[0].url.params["ref"] == SHA
+
+    @pytest.mark.parametrize(
+        ("start", "end", "expected"),
+        [
+            (2, 3, "two\nthree\n"),
+            (4, 99, "four\nfive\n"),  # an end past the last line is clamped
+            (None, 2, "one\ntwo\n"),
+            (5, None, "five\n"),
+            (3, 3, "three\n"),
+        ],
+    )
+    async def test_line_range(self, requests, base, start, end, expected):
+        arguments = {key: value for key, value in (("start_line", start), ("end_line", end)) if value is not None}
+        result = await self.read(serving_file(FIVE_LINES), requests, base, **arguments)
+        assert text_of(result) == expected
+
+    async def test_line_numbers_count_only_newlines(self, requests, base):
+        # A form feed or U+2028 is not a line break for git, the diff, or this tool.
+        data = "a\x0cb\nsecond\u2028still second\nlast".encode()
+        result = await self.read(serving_file(data), requests, base, start_line=2)
+        assert text_of(result) == "second\u2028still second\nlast"
+
+    async def test_start_past_the_end_is_an_error(self, requests, base):
+        result = await self.read(serving_file(FIVE_LINES), requests, base, start_line=6)
+        assert result.is_error
+        assert "past the end of the file (5 lines)" in text_of(result)
+
+    async def test_start_after_end_never_reaches_github(self, requests, base):
+        result = await self.read(serving_file(FIVE_LINES), requests, base, start_line=3, end_line=2)
+        assert result.is_error
+        assert requests == []
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"path": "../README.md"},
+            {"path": "/etc/passwd"},
+            {"path": "a//b"},
+            {"path": "a\\b"},
+            {"path": ""},
+            {"head_sha": "main"},
+            {"head_sha": SHA[:39]},
+            {"head_sha": SHA.upper()},
+            {"repo": "../x"},
+            {"start_line": 0},
+        ],
+    )
+    async def test_invalid_arguments_never_reach_github(self, requests, base, arguments):
+        result = await self.read(serving_file(FIVE_LINES), requests, base, **arguments)
+        assert result.is_error
+        assert requests == []
+
+    @pytest.mark.parametrize("data", [b"\xff\xfe\x00\x01", b"PK\x03\x04\x00\x00"])
+    async def test_binary_file_is_refused(self, requests, base, data):
+        result = await self.read(serving_file(data), requests, base)
+        assert result.is_error
+        assert "binary file" in text_of(result)
+
+    @pytest.mark.parametrize(
+        ("response", "message"),
+        [
+            (httpx.Response(404, json={"message": "Not Found"}), "stats.py does not exist at 90b0cdc"),
+            (httpx.Response(200, json=[{"name": "a.py"}]), "stats.py is a directory"),
+            (httpx.Response(200, json={"type": "submodule", "size": 0}), "is a submodule"),
+            (
+                httpx.Response(200, json={"type": "file", "size": MAX_FILE_BYTES + 1, "encoding": "base64", "content": ""}),
+                f"over the {MAX_FILE_BYTES}-byte cap",
+            ),
+            (httpx.Response(500, text="boom"), "could not fetch stats.py from owner/name@90b0cdc"),
+        ],
+    )
+    async def test_github_problems_are_shown_to_the_model(self, requests, base, response, message):
+        result = await self.read(lambda _request: response, requests, base)
+        assert result.is_error
+        assert message in text_of(result)
 
 
 @pytest.mark.anyio
