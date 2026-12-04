@@ -8,18 +8,14 @@ before anything is written.
 import asyncio
 import io
 import logging
-import re
 import shutil
 import tarfile
 from pathlib import Path
 
-from reviewer.github import GitHubClient, is_valid_repo
+from reviewer.github import GitHubClient, is_valid_repo, is_valid_sha
 from reviewer.sandbox.data_models import DEFAULT_LIMITS, Limits, SandboxError
 
 logger = logging.getLogger(__name__)
-
-# Both end up in a URL path, so they are validated even though they come from the webhook.
-_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 # Longer names are refused outright: the 2025 tarfile filter bypasses
 # (CVE-2025-4517 and related) relied on paths longer than PATH_MAX.
@@ -43,7 +39,7 @@ async def fetch_source(repo: str, head_sha: str, dest: Path, *, gh: GitHubClient
     """
     if not is_valid_repo(repo):
         raise ValueError(f"not an owner/name repo: {repo!r}")
-    if not _SHA.match(head_sha):
+    if not is_valid_sha(head_sha):
         raise ValueError(f"not a full 40-character commit sha: {head_sha!r}")
 
     archive = await gh.download_tarball(repo, head_sha, max_bytes=limits.max_tarball_bytes)
