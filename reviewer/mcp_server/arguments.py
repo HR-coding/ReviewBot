@@ -9,7 +9,7 @@ from typing import Annotated
 
 from pydantic import AfterValidator, Field
 
-from reviewer.github import is_valid_repo
+from reviewer.github import is_valid_repo, is_valid_repo_path, is_valid_sha
 
 
 def _check_repo(repo: str) -> str:
@@ -18,5 +18,23 @@ def _check_repo(repo: str) -> str:
     return repo
 
 
+def _check_sha(sha: str) -> str:
+    if not is_valid_sha(sha):
+        raise ValueError("must be a full 40-character lowercase commit sha")
+    return sha
+
+
+def _check_path(path: str) -> str:
+    if not is_valid_repo_path(path):
+        raise ValueError('must be a relative path inside the repository, like "src/app.py" (no "..", no leading "/")')
+    return path
+
+
 Repo = Annotated[str, Field(description="GitHub repository, owner/name"), AfterValidator(_check_repo)]
 PRNumber = Annotated[int, Field(gt=0)]
+Sha = Annotated[str, Field(description="Full 40-character commit sha"), AfterValidator(_check_sha)]
+RepoPath = Annotated[
+    str, Field(description="File path relative to the repository root, e.g. src/app.py"), AfterValidator(_check_path)
+]
+StartLine = Annotated[int | None, Field(ge=1, description="First line to return (1-based). Omit for line 1.")]
+EndLine = Annotated[int | None, Field(ge=1, description="Last line to return (inclusive). Omit for the last line.")]

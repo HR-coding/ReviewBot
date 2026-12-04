@@ -9,8 +9,8 @@ to stderr, which the client shows but does not parse.
 
 The pieces:
 - `context.py`: `AppContext` (shared by every call) and the startup/shutdown lifespan.
-- `arguments.py`: validated argument types (`Repo`, `PRNumber`).
-- `github_tools.py`: `get_pr_diff`.
+- `arguments.py`: validated argument types (`Repo`, `Sha`, `RepoPath`, ...).
+- `github_tools.py`: `get_pr_diff`, `get_file_content`.
 """
 
 import logging
