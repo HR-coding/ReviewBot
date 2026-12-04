@@ -12,7 +12,7 @@ import pytest
 
 from mcp import Client
 from mcp.server.mcpserver import Context
-from reviewer.ingest.github_client import GitHubClient
+from reviewer.github import GitHubClient
 from reviewer.mcp_server.server import AppContext, create_server
 from reviewer.sandbox.data_models import SandboxError
 from reviewer.sandbox.work_dir import LOCK_FILE

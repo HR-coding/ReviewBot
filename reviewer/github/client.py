@@ -1,13 +1,27 @@
+"""`GitHubClient`: the GitHub REST API calls the reviewer makes.
+
+One shared `httpx.AsyncClient` per GitHubClient; use it as `async with GitHubClient(token) as gh:`.
+Every call goes through `_request`, which retries what is safe to retry (see
+retry.py), except `download_tarball`, which streams.
+
+Sections: sending requests · pull requests · repository contents · comments.
+"""
+
 import asyncio
-from collections.abc import Awaitable, Callable
 import logging
 import random
-import re
 import time
+from collections.abc import Awaitable, Callable
 
 import httpx
 
+from reviewer.github.errors import ResponseTooLargeError, api_error
+from reviewer.github.retry import is_secondary_rate_limit, retry_delay, should_retry
+
 logger = logging.getLogger(__name__)
+
+ACCEPT_JSON = {"Accept": "application/vnd.github+json"}
+ACCEPT_DIFF = {"Accept": "application/vnd.github.diff"}
 
 # Hidden marker (invisible once GitHub renders the Markdown) that identifies the
 # bot's review comment, so a later push updates it instead of adding another.
@@ -16,114 +30,6 @@ COMMENT_MARKER = "<!-- pr-reviewer -->"
 # Upper bound on comment pages to scan (100 comments each) when looking for the
 # bot's own comment, so a huge thread can't keep the task paging forever.
 MAX_COMMENT_PAGES = 10
-
-# Statuses that may be temporary, but may also mean GitHub already did the work
-# (a 502 can arrive after the request was processed): retried for GET/PATCH only.
-RETRYABLE_SERVER_ERRORS = (500, 502, 503, 504)
-
-# Network errors raised before the request was sent, so retrying can't
-# duplicate anything, even for POST.
-NEVER_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
-
-# "owner/name" goes into URL paths, so only GitHub's own characters are allowed.
-# Owners have no dots; a name may (".github"), but "." and ".." would let httpx
-# normalise "/repos/../x" into "/x", a path outside /repos/.
-_REPO = re.compile(r"^[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}$")
-
-
-def is_valid_repo(repo: str) -> bool:
-    """True if `repo` is a GitHub "owner/name" that is safe to put in an API path."""
-    return bool(_REPO.match(repo)) and repo.split("/")[1] not in (".", "..")
-
-
-class GitHubAPIError(Exception):
-    def __init__(self, message: str, status_code: int | None = None) -> None:
-        self.status_code = status_code
-        self.message = message
-        prefix = f"GitHub API Error ({self.status_code})" if self.status_code else "GitHub API Network Error"
-        super().__init__(f"{prefix} : {message}")
-
-
-class ResponseTooLargeError(GitHubAPIError):
-    """A download went over its byte cap and was abandoned (nothing is returned)."""
-
-
-def _is_secondary_rate_limit(response: httpx.Response) -> bool:
-    if response.status_code not in (403, 429):
-        return False
-    return "secondary rate limit" in response.text.lower()
-
-
-def _is_rate_limited(response: httpx.Response) -> bool:
-    """429, or a 403 that carries a rate-limit signal (a plain 403 = no permission)."""
-    if response.status_code == 429:
-        return True
-    if response.status_code == 403:
-        if "retry-after" in response.headers:
-            return True
-        if response.headers.get("x-ratelimit-remaining") == "0":
-            return True
-        if _is_secondary_rate_limit(response):
-            return True
-    return False
-
-
-def _retry_delay(response: httpx.Response, now: float) -> float | None:
-    """Return the header-requested delay in seconds, or None to fall back to backoff.
-
-    `now` must be wall-clock Unix time (`time.time()`): `x-ratelimit-reset` is an
-    epoch timestamp, not a duration.
-    """
-    retry_after = response.headers.get("retry-after")
-    if retry_after is not None:
-        try:
-            return float(retry_after)
-        except ValueError:
-            return None
-
-    if response.headers.get("x-ratelimit-remaining") == "0":
-        reset_raw = response.headers.get("x-ratelimit-reset")
-        if reset_raw is not None:
-            try:
-                return float(reset_raw) - now
-            except ValueError:
-                return None
-
-    return None
-
-
-def _should_retry(method: str, *, response: httpx.Response | None = None, error: Exception | None = None) -> bool:
-    """GET is always safe to repeat; POST only when it certainly had no effect.
-
-    PATCH counts as safe here because ours sets the whole body: repeating it
-    gives the same result (not true of every PATCH in general).
-    """
-    is_idempotent = method.upper() in ("GET", "PATCH")
-
-    if error is not None:
-        if isinstance(error, NEVER_SENT_ERRORS):
-            return True
-        if isinstance(error, httpx.RequestError):
-            # ReadTimeout etc.: the request may have been processed.
-            return is_idempotent
-        return False
-
-    if response is not None:
-        if _is_rate_limited(response):
-            return True  # GitHub refused it before doing anything
-        if response.status_code in RETRYABLE_SERVER_ERRORS:
-            return is_idempotent
-        return False
-
-    return False
-
-
-def _error(response: httpx.Response | None, error: httpx.RequestError | None) -> GitHubAPIError:
-    """The GitHubAPIError for a failed attempt (chain it with `raise ... from error`)."""
-    if error is not None:
-        return GitHubAPIError(f"Request Error: {error}")
-    assert response is not None
-    return GitHubAPIError(message=response.text[:500], status_code=response.status_code)
 
 
 class GitHubClient:
@@ -169,6 +75,10 @@ class GitHubClient:
     async def __aexit__(self, exc_type, exc_value, exc_tb) -> None:
         await self._client.aclose()
 
+    # ------------------------------------------------------------------
+    # Sending requests (retries and waiting)
+    # ------------------------------------------------------------------
+
     def _backoff(self, attempt: int) -> float:
         """Full jitter: uniform(0, min(max_delay, base_delay * 2^(attempt-1)))."""
         ceiling = min(self.max_delay, self.base_delay * (2 ** (attempt - 1)))
@@ -176,12 +86,12 @@ class GitHubClient:
 
     def _compute_delay(self, response: httpx.Response | None, attempt: int) -> float:
         if response is not None:
-            header_delay = _retry_delay(response, self._clock())
+            header_delay = retry_delay(response, self._clock())
             if header_delay is not None:
                 # Clock skew can make reset - now negative.
                 return max(0.0, header_delay)
 
-            if _is_secondary_rate_limit(response):
+            if is_secondary_rate_limit(response):
                 # GitHub: wait at least a minute, then back off exponentially.
                 secondary_ceiling = max(60.0, 60.0 * (2 ** (attempt - 1)))
                 return self._rng.uniform(60.0, secondary_ceiling)
@@ -203,9 +113,9 @@ class GitHubClient:
 
             status_label = response.status_code if response is not None else type(error).__name__
 
-            if not _should_retry(method, response=response, error=error) or attempt == self.max_attempts:
+            if not should_retry(method, response=response, error=error) or attempt == self.max_attempts:
                 logger.error("GitHub API failed %s %s: status=%s", method, url, status_label)
-                raise _error(response, error) from error
+                raise api_error(response, error) from error
 
             delay = self._compute_delay(response, attempt)
             if delay > self.max_wait:
@@ -215,7 +125,7 @@ class GitHubClient:
                     "GitHub API failed %s %s: status=%s, wait %.1fs exceeds max_wait %.1fs",
                     method, url, status_label, delay, self.max_wait,
                 )
-                raise _error(response, error) from error
+                raise api_error(response, error) from error
 
             logger.warning(
                 "GitHub %s %s: status=%s, retrying in %.1fs (attempt %d/%d)",
@@ -225,13 +135,17 @@ class GitHubClient:
 
         raise AssertionError("unreachable: the loop returns or raises")
 
+    # ------------------------------------------------------------------
+    # Pull requests
+    # ------------------------------------------------------------------
+
     async def get_pr_diff(self, repo: str, number: int) -> str:
-        response = await self._request(
-            "GET",
-            f"/repos/{repo}/pulls/{number}",
-            headers={"Accept": "application/vnd.github.diff"},
-        )
+        response = await self._request("GET", f"/repos/{repo}/pulls/{number}", headers=ACCEPT_DIFF)
         return response.text
+
+    # ------------------------------------------------------------------
+    # Repository contents (at one commit)
+    # ------------------------------------------------------------------
 
     async def download_tarball(self, repo: str, sha: str, *, max_bytes: int) -> bytes:
         """The repo's source at `sha` as a .tar.gz, refusing anything over `max_bytes`.
@@ -253,13 +167,11 @@ class GitHubClient:
         chunks: list[bytes] = []
         received = 0
         try:
-            async with self._client.stream(
-                "GET", url, headers={"Accept": "application/vnd.github+json"}, follow_redirects=True
-            ) as response:
+            async with self._client.stream("GET", url, headers=ACCEPT_JSON, follow_redirects=True) as response:
                 if not response.is_success:
                     await response.aread()  # small error body, needed for .text
                     logger.error("GitHub API failed GET %s: status=%s", url, response.status_code)
-                    raise _error(response, None)
+                    raise api_error(response, None)
 
                 declared = response.headers.get("content-length")
                 if declared is not None and declared.isdigit() and int(declared) > max_bytes:
@@ -272,56 +184,18 @@ class GitHubClient:
                     chunks.append(chunk)
         except httpx.RequestError as err:
             logger.error("GitHub API failed GET %s: %s", url, type(err).__name__)
-            raise _error(None, err) from err
+            raise api_error(None, err) from err
 
         logger.info("Downloaded %s@%s tarball: %d bytes", repo, sha[:7], received)
         return b"".join(chunks)
 
+    # ------------------------------------------------------------------
+    # Comments (a PR's conversation comments live in the issues API)
+    # ------------------------------------------------------------------
+
     async def post_comment(self, repo: str, number: int, body: str) -> str:
         response = await self._request(
-            "POST",
-            f"/repos/{repo}/issues/{number}/comments",
-            headers={"Accept": "application/vnd.github+json"},
-            json={"body": body},
-        )
-        return response.json()["html_url"]
-
-    async def _get_login(self) -> str:
-        """The login the token acts as (with a PAT, that's you; with an App, `name[bot]`)."""
-        if self._login is None:
-            response = await self._request("GET", "/user", headers={"Accept": "application/vnd.github+json"})
-            login: str = response.json()["login"]
-            self._login = login
-            return login
-        return self._login
-
-    async def _list_comments(self, repo: str, number: int) -> list[dict]:
-        comments: list[dict] = []
-        url: str | None = f"/repos/{repo}/issues/{number}/comments?per_page=100"
-        pages = 0
-
-        while url is not None:
-            if pages == MAX_COMMENT_PAGES:
-                logger.warning("%s#%s: stopped listing comments after %d pages", repo, number, pages)
-                break
-            response = await self._request(
-                "GET",
-                url,
-                headers={"Accept": "application/vnd.github+json"},
-            )
-            comments.extend(response.json())
-            pages += 1
-            next_link = response.links.get("next")
-            url = next_link["url"] if next_link else None
-
-        return comments
-
-    async def _update_comment(self, repo: str, comment_id: int, body: str) -> str:
-        response = await self._request(
-            "PATCH",
-            f"/repos/{repo}/issues/comments/{comment_id}",
-            headers={"Accept": "application/vnd.github+json"},
-            json={"body": body},
+            "POST", f"/repos/{repo}/issues/{number}/comments", headers=ACCEPT_JSON, json={"body": body}
         )
         return response.json()["html_url"]
 
@@ -342,3 +216,35 @@ class GitHubClient:
                 return await self._update_comment(repo, comment["id"], marked_body)
 
         return await self.post_comment(repo, number, marked_body)
+
+    async def _get_login(self) -> str:
+        """The login the token acts as (with a PAT, that's you; with an App, `name[bot]`)."""
+        if self._login is None:
+            response = await self._request("GET", "/user", headers=ACCEPT_JSON)
+            login: str = response.json()["login"]
+            self._login = login
+            return login
+        return self._login
+
+    async def _list_comments(self, repo: str, number: int) -> list[dict]:
+        comments: list[dict] = []
+        url: str | None = f"/repos/{repo}/issues/{number}/comments?per_page=100"
+        pages = 0
+
+        while url is not None:
+            if pages == MAX_COMMENT_PAGES:
+                logger.warning("%s#%s: stopped listing comments after %d pages", repo, number, pages)
+                break
+            response = await self._request("GET", url, headers=ACCEPT_JSON)
+            comments.extend(response.json())
+            pages += 1
+            next_link = response.links.get("next")
+            url = next_link["url"] if next_link else None
+
+        return comments
+
+    async def _update_comment(self, repo: str, comment_id: int, body: str) -> str:
+        response = await self._request(
+            "PATCH", f"/repos/{repo}/issues/comments/{comment_id}", headers=ACCEPT_JSON, json={"body": body}
+        )
+        return response.json()["html_url"]

@@ -6,8 +6,14 @@ from typing import Any
 import httpx
 import pytest
 
-from reviewer.ingest import github_client
-from reviewer.ingest.github_client import COMMENT_MARKER, GitHubAPIError, GitHubClient, is_valid_repo
+from reviewer.github import (
+    COMMENT_MARKER,
+    MAX_COMMENT_PAGES,
+    GitHubAPIError,
+    GitHubClient,
+    ResponseTooLargeError,
+    is_valid_repo,
+)
 
 TOKEN = "ghp_TEST_SECRET_123"
 NOW = 1_700_000_000.0  # the fake wall clock (Unix time) every client in this file sees
@@ -365,7 +371,7 @@ class TestBackoff:
 
 @pytest.mark.anyio
 async def test_each_retry_is_logged_without_the_token(make_client, caplog):
-    caplog.set_level(logging.WARNING, logger="reviewer.ingest.github_client")
+    caplog.set_level(logging.WARNING, logger="reviewer.github.client")
     handler, _ = scripted(httpx.Response(502), httpx.Response(502), httpx.Response(200, text="d"))
 
     async with make_client(handler) as gh:
@@ -506,14 +512,14 @@ class TestUpsertComment:
 
     async def test_stops_listing_after_the_page_cap(self, make_client):
         # A huge thread can't keep the task paging forever.
-        many = [comment(i, "someone", "hi") for i in range(github_client.MAX_COMMENT_PAGES + 5)]
+        many = [comment(i, "someone", "hi") for i in range(MAX_COMMENT_PAGES + 5)]
         api = FakeGitHubAPI(many, per_page=1)
 
         async with make_client(api) as gh:
             await gh.upsert_comment("o/r", 1, "the review")
 
         list_calls = [c for c in api.calls if c[0] == "GET" and c[1].endswith("/comments")]
-        assert len(list_calls) == github_client.MAX_COMMENT_PAGES
+        assert len(list_calls) == MAX_COMMENT_PAGES
 
     async def test_retry_after_lost_post_reply_updates_instead_of_duplicating(self, make_client):
         # The POST succeeds on GitHub but the reply
@@ -579,7 +585,7 @@ class TestDownloadTarball:
     async def test_declared_size_over_the_cap_is_refused(self, make_client):
         handler, _ = self.redirecting(httpx.Response(200, content=b"x" * 101))
         async with make_client(handler) as gh:
-            with pytest.raises(github_client.ResponseTooLargeError, match="101 bytes"):
+            with pytest.raises(ResponseTooLargeError, match="101 bytes"):
                 await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
 
     @pytest.mark.anyio
@@ -594,7 +600,7 @@ class TestDownloadTarball:
 
         handler, _ = self.redirecting(httpx.Response(200, content=endless()))
         async with make_client(handler) as gh:
-            with pytest.raises(github_client.ResponseTooLargeError, match="while downloading"):
+            with pytest.raises(ResponseTooLargeError, match="while downloading"):
                 await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=200)
         assert len(sent) < 10  # stopped right after the cap, not after the whole stream
 

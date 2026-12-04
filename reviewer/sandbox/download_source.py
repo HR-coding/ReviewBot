@@ -13,7 +13,7 @@ import shutil
 import tarfile
 from pathlib import Path
 
-from reviewer.ingest.github_client import GitHubClient, is_valid_repo
+from reviewer.github import GitHubClient, is_valid_repo
 from reviewer.sandbox.data_models import DEFAULT_LIMITS, Limits, SandboxError
 
 logger = logging.getLogger(__name__)

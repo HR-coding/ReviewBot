@@ -132,7 +132,7 @@ class FakeGitHubClient:
     """Stand-in for `GitHubClient` in the webhook tests.
 
     `comments_upserted` records every `upsert_comment` call (repo, number, body).
-    How an upsert becomes PATCH vs POST is tested in test_github_client.py;
+    How an upsert becomes PATCH vs POST is tested in test_github.py;
     here we only check that the task calls it with the right arguments.
     It has no `post_comment` on purpose: if the task went back to plain POSTs,
     the call would fail and the tests would catch it.

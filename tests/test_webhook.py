@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 from reviewer.ingest import webhook
 from reviewer.agent.nodes import ReviewError
-from reviewer.ingest.github_client import GitHubAPIError
+from reviewer.github import GitHubAPIError
 
 DIFFS_DIR = Path(__file__).parent / "fixtures" / "diffs"
 
@@ -282,7 +282,7 @@ class TestDeduplication:
         assert count_logs(caplog, f"[{delivery_2}] Reviewing") == 1
         assert count_logs(caplog, "Duplicate delivery ignored") == 0
         # Two upserts. On GitHub that's still ONE comment, updated twice: the
-        # client finds its own comment and PATCHes it (test_github_client.py U2).
+        # client finds its own comment and PATCHes it (TestUpsertComment in test_github.py).
         assert len(fake_github.comments_upserted) == 2
 
     def test_failed_delivery_is_retried(self, post_webhook, opened, caplog, fake_github, fake_review):

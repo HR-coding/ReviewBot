@@ -25,7 +25,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from reviewer.config import settings
-from reviewer.ingest.github_client import GitHubAPIError, GitHubClient, is_valid_repo
+from reviewer.github import GitHubAPIError, GitHubClient, is_valid_repo
 from reviewer.sandbox.docker_helpers import remove_stale_containers
 from reviewer.sandbox.work_dir import WorkDir, default_base, remove_abandoned_work_dirs
 

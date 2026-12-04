@@ -1,5 +1,5 @@
 from reviewer.ingest.signature import verify_github_signature
-from reviewer.ingest.github_client import GitHubClient, GitHubAPIError
+from reviewer.github import GitHubClient, GitHubAPIError
 from reviewer.config import settings
 from reviewer.ingest.events import PREvent
 from reviewer.agent.nodes import review_diff, ReviewError

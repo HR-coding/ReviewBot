@@ -18,7 +18,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from reviewer.ingest.github_client import GitHubClient
+from reviewer.github import GitHubClient
 from reviewer.sandbox.data_models import Limits
 from reviewer.sandbox.download_source import UnsafeArchiveError, extract_safely, fetch_source
 

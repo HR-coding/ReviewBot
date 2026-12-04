@@ -22,7 +22,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from reviewer.ingest.github_client import GitHubAPIError, GitHubClient
+from reviewer.github import GitHubAPIError, GitHubClient
 from reviewer.sandbox.docker_helpers import SANDBOX_IMAGE, remove_tree
 from reviewer.sandbox.install_dependencies import install_deps
 from reviewer.sandbox.data_models import DEFAULT_LIMITS, CheckResult, CheckStatus, Limits, SandboxError

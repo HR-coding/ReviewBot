@@ -396,7 +396,7 @@ class TestRunCheckOnPR1:
 
     @pytest.fixture
     async def gh(self):
-        from reviewer.ingest.github_client import GitHubClient
+        from reviewer.github import GitHubClient
 
         async with GitHubClient(_github_token() or "") as client:
             yield client
