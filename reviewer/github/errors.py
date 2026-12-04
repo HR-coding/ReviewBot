@@ -1,7 +1,7 @@
 """Errors raised by the GitHub client.
 
-Every failure is a `GitHubAPIError`; a subclass marks a case a caller may want
-to handle on its own.
+Every failure is a `GitHubAPIError`; the subclasses let a caller react to the
+cases it can explain (a missing file, a directory, a file over the cap).
 """
 
 import httpx
@@ -17,6 +17,18 @@ class GitHubAPIError(Exception):
 
 class ResponseTooLargeError(GitHubAPIError):
     """A download went over its byte cap and was abandoned (nothing is returned)."""
+
+
+class FileTooLargeError(ResponseTooLargeError):
+    """A repository file is bigger than the caller's cap (its content is not decoded)."""
+
+
+class FileNotFoundInRepoError(GitHubAPIError):
+    """No such path at that commit (or the token can't see the repository)."""
+
+
+class NotAFileError(GitHubAPIError):
+    """The path is a directory, a submodule, or a symlink pointing outside the repository."""
 
 
 def api_error(response: httpx.Response | None, error: httpx.RequestError | None) -> GitHubAPIError:

@@ -8,15 +8,26 @@ Sections: sending requests · pull requests · repository contents · comments.
 """
 
 import asyncio
+import base64
 import logging
 import random
 import time
 from collections.abc import Awaitable, Callable
+from typing import Any
+from urllib.parse import quote
 
 import httpx
 
-from reviewer.github.errors import ResponseTooLargeError, api_error
+from reviewer.github.errors import (
+    FileNotFoundInRepoError,
+    FileTooLargeError,
+    GitHubAPIError,
+    NotAFileError,
+    ResponseTooLargeError,
+    api_error,
+)
 from reviewer.github.retry import is_secondary_rate_limit, retry_delay, should_retry
+from reviewer.github.validation import is_valid_repo, is_valid_repo_path, is_valid_sha
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +200,38 @@ class GitHubClient:
         logger.info("Downloaded %s@%s tarball: %d bytes", repo, sha[:7], received)
         return b"".join(chunks)
 
+    async def get_file(self, repo: str, sha: str, path: str, *, max_bytes: int) -> bytes:
+        """The bytes of the file at `path` in `repo` at commit `sha`.
+
+        `path` is percent-encoded so "?" or "#" in a file name can't end the path
+        and add or override query parameters such as `ref`.
+
+        Raises ValueError for a bad repo, sha or path (nothing is sent);
+        FileNotFoundInRepoError, NotAFileError, FileTooLargeError, or
+        GitHubAPIError for anything else.
+        """
+        if not is_valid_repo(repo):
+            raise ValueError(f"not an owner/name repo: {repo!r}")
+        if not is_valid_sha(sha):
+            raise ValueError(f"not a full 40-character commit sha: {sha!r}")
+        if not is_valid_repo_path(path):
+            raise ValueError(f"not a relative path inside the repository: {path!r}")
+
+        try:
+            response = await self._request(
+                "GET", f"/repos/{repo}/contents/{quote(path, safe='/')}", params={"ref": sha}, headers=ACCEPT_JSON
+            )
+        except GitHubAPIError as err:
+            if err.status_code == 404:
+                raise FileNotFoundInRepoError(f"{path} does not exist at {sha[:7]}", 404) from err
+            raise
+
+        try:
+            data = response.json()
+        except ValueError as err:
+            raise GitHubAPIError(f"contents of {path}: response is not JSON") from err
+        return _file_bytes(data, path, max_bytes=max_bytes)
+
     # ------------------------------------------------------------------
     # Comments (a PR's conversation comments live in the issues API)
     # ------------------------------------------------------------------
@@ -248,3 +291,42 @@ class GitHubClient:
             "PATCH", f"/repos/{repo}/issues/comments/{comment_id}", headers=ACCEPT_JSON, json={"body": body}
         )
         return response.json()["html_url"]
+
+
+def _file_bytes(data: Any, path: str, *, max_bytes: int) -> bytes:
+    """The file's bytes from a contents-API JSON answer, or the reason there are none.
+
+    The JSON form (not the raw media type) says what the path is, so a
+    directory, submodule or symlink is refused instead of being returned as if
+    it were the file. A symlink to a file inside the same repository is resolved
+    by GitHub and arrives as that file.
+
+    The size is checked before decoding: over 1 MB GitHub sends no content at
+    all, so `size` is the only reliable signal, and there's no point building a
+    copy that will be thrown away.
+    """
+    if isinstance(data, list):
+        raise NotAFileError(f"{path} is a directory")
+    if not isinstance(data, dict):
+        raise GitHubAPIError(f"contents of {path}: unexpected response")
+    kind = data.get("type")
+    if kind != "file":
+        raise NotAFileError(f"{path} is a {kind}, not a file")
+
+    size = data.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise GitHubAPIError(f"contents of {path}: missing size")
+    if size > max_bytes:
+        raise FileTooLargeError(f"{path} is {size} bytes, over the {max_bytes}-byte cap")
+
+    content = data.get("content")
+    if data.get("encoding") != "base64" or not isinstance(content, str):
+        raise GitHubAPIError(f"contents of {path}: no base64 content")
+    try:
+        # GitHub wraps the base64 in newlines; non-validating decoding skips them.
+        raw = base64.b64decode(content)
+    except ValueError as err:  # binascii.Error, or non-ASCII text
+        raise GitHubAPIError(f"contents of {path}: invalid base64") from err
+    if len(raw) != size:
+        raise GitHubAPIError(f"contents of {path}: {len(raw)} bytes decoded, {size} expected")
+    return raw
