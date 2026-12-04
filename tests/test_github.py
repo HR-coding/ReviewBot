@@ -1,3 +1,4 @@
+import base64
 import json
 import logging
 import random
@@ -9,10 +10,15 @@ import pytest
 from reviewer.github import (
     COMMENT_MARKER,
     MAX_COMMENT_PAGES,
+    FileNotFoundInRepoError,
+    FileTooLargeError,
     GitHubAPIError,
     GitHubClient,
+    NotAFileError,
     ResponseTooLargeError,
     is_valid_repo,
+    is_valid_repo_path,
+    is_valid_sha,
 )
 
 TOKEN = "ghp_TEST_SECRET_123"
@@ -648,3 +654,147 @@ class TestIsValidRepo:
     )
     def test_invalid(self, repo):
         assert not is_valid_repo(repo)
+
+
+SHA = "90b0cdc93e002cd655d651df9133e1e4c1773e4f"
+
+
+def file_json(data: bytes, *, path: str = "stats.py", **overrides: Any) -> dict:
+    """The contents API's answer for a file: base64 wrapped at 60 characters, like GitHub's."""
+    encoded = base64.b64encode(data).decode()
+    wrapped = "\n".join(encoded[i : i + 60] for i in range(0, len(encoded), 60)) + "\n"
+    body = {"type": "file", "path": path, "size": len(data), "encoding": "base64", "content": wrapped}
+    body.update(overrides)
+    return body
+
+
+@pytest.mark.anyio
+class TestGetFile:
+    """`get_file` reads one file at a pinned commit and refuses anything that isn't a small regular file."""
+
+    def answering(self, response: httpx.Response):
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return response
+
+        return handler, requests
+
+    async def test_returns_the_decoded_bytes_at_the_commit(self, make_client):
+        data = b"def mean(xs):\n    return sum(xs) / len(xs)\n" * 5  # long enough to be wrapped
+        handler, requests = self.answering(httpx.Response(200, json=file_json(data)))
+        async with make_client(handler) as gh:
+            assert await gh.get_file("owner/name", SHA, "pkg/stats.py", max_bytes=1000) == data
+
+        (request,) = requests
+        assert request.url.path == "/repos/owner/name/contents/pkg/stats.py"
+        assert request.url.params["ref"] == SHA
+        assert request.headers["accept"] == "application/vnd.github+json"
+
+    async def test_special_characters_cannot_change_the_query(self, make_client):
+        # Unquoted, "?ref=main" would start the query and "#" would cut it off.
+        handler, requests = self.answering(httpx.Response(200, json=file_json(b"x")))
+        async with make_client(handler) as gh:
+            await gh.get_file("owner/name", SHA, "a b/c?ref=main#e.py", max_bytes=10)
+
+        (request,) = requests
+        assert request.url.raw_path == f"/repos/owner/name/contents/a%20b/c%3Fref%3Dmain%23e.py?ref={SHA}".encode()
+        assert request.url.params.get_list("ref") == [SHA]
+
+    @pytest.mark.parametrize(
+        ("body", "kind"),
+        [
+            ([{"type": "file", "name": "a.py"}], "directory"),  # a directory is a JSON list
+            ({"type": "symlink", "target": "/etc/passwd", "size": 11}, "symlink"),
+            ({"type": "submodule", "size": 0}, "submodule"),
+        ],
+    )
+    async def test_anything_but_a_file_is_refused(self, make_client, body, kind):
+        handler, _ = self.answering(httpx.Response(200, json=body))
+        async with make_client(handler) as gh:
+            with pytest.raises(NotAFileError, match=kind):
+                await gh.get_file("owner/name", SHA, "thing", max_bytes=1000)
+
+    async def test_over_the_cap_is_refused_before_decoding(self, make_client):
+        # Over 1 MB GitHub sends no content at all; the size alone must decide.
+        body = {"type": "file", "size": 2_000_000, "encoding": "none", "content": ""}
+        handler, _ = self.answering(httpx.Response(200, json=body))
+        async with make_client(handler) as gh:
+            with pytest.raises(FileTooLargeError, match="2000000 bytes"):
+                await gh.get_file("owner/name", SHA, "big.json", max_bytes=1000)
+
+    async def test_missing_file_has_its_own_error(self, make_client):
+        handler, _ = self.answering(httpx.Response(404, json={"message": "Not Found"}))
+        async with make_client(handler) as gh:
+            with pytest.raises(FileNotFoundInRepoError, match="nope.py does not exist at 90b0cdc") as info:
+                await gh.get_file("owner/name", SHA, "nope.py", max_bytes=1000)
+        assert info.value.status_code == 404
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"size": 3},  # decodes to a different length
+            {"content": "!!!not base64 at all"},
+            {"content": "é"},  # non-ASCII text
+            {"encoding": "none"},
+            {"size": "12"},
+        ],
+    )
+    async def test_malformed_answer_is_an_api_error(self, make_client, overrides):
+        handler, _ = self.answering(httpx.Response(200, json=file_json(b"hello world", **overrides)))
+        async with make_client(handler) as gh:
+            with pytest.raises(GitHubAPIError, match="contents of stats.py"):
+                await gh.get_file("owner/name", SHA, "stats.py", max_bytes=1000)
+
+    @pytest.mark.parametrize(
+        ("repo", "sha", "path"),
+        [
+            ("../x", SHA, "a.py"),
+            ("owner/name", "main", "a.py"),
+            ("owner/name", SHA, "../secrets"),
+            ("owner/name", SHA, "/etc/passwd"),
+        ],
+    )
+    async def test_bad_arguments_send_nothing(self, make_client, repo, sha, path):
+        handler, requests = self.answering(httpx.Response(200, json=file_json(b"x")))
+        async with make_client(handler) as gh:
+            with pytest.raises(ValueError):
+                await gh.get_file(repo, sha, path, max_bytes=1000)
+        assert requests == []
+
+
+class TestIsValidSha:
+    def test_valid(self):
+        assert is_valid_sha(SHA)
+
+    @pytest.mark.parametrize("sha", ["main", SHA[:7], SHA[:39], SHA + "0", SHA.upper(), "g" * 40, ""])
+    def test_invalid(self, sha):
+        assert not is_valid_sha(sha)
+
+
+class TestIsValidRepoPath:
+    @pytest.mark.parametrize("path", ["stats.py", "src/app.py", ".github/workflows/ci.yml", "a b/c?d#e.py", "..foo", "x..y/z"])
+    def test_valid(self, path):
+        assert is_valid_repo_path(path)
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            "a/./b",
+            ".",
+            "a//b",
+            "a/",
+            "a\\b",
+            "a\x00b",
+            "a\nb",
+            "a\x7fb",
+            "a" * 1025,
+        ],
+    )
+    def test_invalid(self, path):
+        assert not is_valid_repo_path(path)
