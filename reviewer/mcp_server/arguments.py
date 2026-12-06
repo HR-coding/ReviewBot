@@ -40,6 +40,11 @@ RepoPath = Annotated[
 StartLine = Annotated[int | None, Field(ge=1, description="First line to return (1-based). Omit for line 1.")]
 EndLine = Annotated[int | None, Field(ge=1, description="Last line to return (inclusive). Omit for the last line.")]
 
+# GitHub refuses comment bodies over 65,536 characters; the hidden marker the
+# client adds needs a little room.
+MAX_COMMENT_CHARS = 65_000
+CommentBody = Annotated[str, Field(min_length=1, max_length=MAX_COMMENT_CHARS, description="Markdown body of the review")]
+
 # Length in characters here; the byte cap and the compile check run in the tool.
 TestCode = Annotated[
     str,

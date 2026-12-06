@@ -1,27 +1,49 @@
-"""Tools that read from GitHub: the PR's diff and its files at the head commit.
+"""Tools that talk to GitHub: read the PR's diff and files, and post the review.
 
-Everything they return was written by the PR author: untrusted, like the diff.
-A failure the model can act on (wrong path, bad range, file too large) is a
-ToolError, so the model sees the message and can try again.
+Everything the read tools return was written by the PR author: untrusted, like
+the diff. A failure the model can act on (wrong path, bad range, file too
+large) is a ToolError, so the model sees the message and can try again.
+
+post_review_comment writes to GitHub. It is on the server for the host's own
+use and is never offered to the model: the host's allowlist decides that,
+because a prompt injection in the diff could otherwise make the model post
+"LGTM" or anything else in the bot's name.
 """
+
+from pydantic import BaseModel
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from reviewer.github import FileNotFoundInRepoError, FileTooLargeError, GitHubAPIError, NotAFileError
-from reviewer.mcp_server.arguments import EndLine, PRNumber, Repo, RepoPath, Sha, StartLine
+from reviewer.mcp_server.arguments import CommentBody, EndLine, PRNumber, Repo, RepoPath, Sha, StartLine
 from reviewer.mcp_server.context import AppContext
 
 # Largest file get_file_content returns (about 5,000 lines of code). Bigger files
 # cost the model too much context; GitHub's JSON form also stops at 1 MB.
 MAX_FILE_BYTES = 200_000
 
+# Hints for clients, not enforcement: the read tools change nothing, and posting
+# replaces the bot's earlier review on the PR (destructive) but gives the same
+# result when repeated (idempotent).
+READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
+POSTS_TO_GITHUB = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True
+)
+
+
+class PostedComment(BaseModel):
+    """Where the review comment is on GitHub."""
+
+    url: str
+
 
 def register_github_tools(mcp: MCPServer[AppContext]) -> None:
     # A plain string has no fields to structure; with structured output on, the
     # text would be sent twice (as text and as {"result": ...}).
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(structured_output=False, annotations=READ_ONLY)
     async def get_pr_diff(repo: Repo, pr_number: PRNumber, ctx: Context[AppContext]) -> str:
         """Return the unified diff of a pull request, as GitHub produces it."""
         gh = ctx.request_context.lifespan_context.gh
@@ -31,7 +53,7 @@ def register_github_tools(mcp: MCPServer[AppContext]) -> None:
             # The model (or host) chose these arguments, so tell it what failed.
             raise ToolError(f"could not fetch the diff of {repo}#{pr_number}: {err}") from err
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(structured_output=False, annotations=READ_ONLY)
     async def get_file_content(
         repo: Repo,
         head_sha: Sha,
@@ -58,6 +80,21 @@ def register_github_tools(mcp: MCPServer[AppContext]) -> None:
             raise ToolError(f"could not fetch {path} from {repo}@{head_sha[:7]}: {err}") from err
 
         return select_lines(decode_text(data, path), start_line, end_line)
+
+    @mcp.tool(annotations=POSTS_TO_GITHUB)
+    async def post_review_comment(
+        repo: Repo, pr_number: PRNumber, body: CommentBody, ctx: Context[AppContext]
+    ) -> PostedComment:
+        """Post the review as the bot's comment on the pull request, replacing its previous review.
+
+        Host only: never offered to the model.
+        """
+        gh = ctx.request_context.lifespan_context.gh
+        try:
+            url = await gh.upsert_comment(repo, pr_number, body)
+        except GitHubAPIError as err:
+            raise ToolError(f"could not post the review on {repo}#{pr_number}: {err}") from err
+        return PostedComment(url=url)
 
 
 def decode_text(data: bytes, path: str) -> str:
