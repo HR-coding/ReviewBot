@@ -7,7 +7,8 @@ from collections.abc import Callable
 
 from reviewer.ingest import webhook
 from reviewer.agent.nodes import ReviewError
-from reviewer.agent.mcp_host import ServerToolError
+from reviewer.agent.mcp_host import CheckRecord, PinnedArguments, ServerToolError
+from reviewer.sandbox.data_models import CheckResult, Failure
 
 DIFFS_DIR = Path(__file__).parent / "fixtures" / "diffs"
 
@@ -326,6 +327,41 @@ class TestPostedComment:
         assert number == payload["number"]
         assert fake_review.review_to_return in body
         assert payload["pull_request"]["head"]["sha"][:7] in body
+
+    def test_review_is_pinned_to_the_events_repo_pr_and_commit(self, post_webhook, opened, fake_server, fake_review):
+        # The model's tools get these values from the signed event, never from the model.
+        payload = json.loads(opened)
+
+        post_webhook("pull_request", opened, delivery="delivery-27")
+
+        assert fake_review.pinned == [
+            PinnedArguments(
+                repo=payload["repository"]["full_name"],
+                pr_number=payload["number"],
+                head_sha=payload["pull_request"]["head"]["sha"],
+            )
+        ]
+
+    def test_checks_that_ran_are_listed_under_the_review(self, post_webhook, opened, fake_server, fake_review):
+        failed = CheckResult(
+            status="failed", passed=0, failed=1, errors=0, skipped=0, duration_s=0.4, output_tail="",
+            failures=[Failure(name="test_repro::test_last_window", message="assert [1.5] == [1.5, 2.5]", trace="")],
+        )
+        fake_review.checks_to_return = [CheckRecord("def test_last_window(): ...", failed)]
+
+        post_webhook("pull_request", opened, delivery="delivery-28")
+
+        (_, _, body), = fake_server.comments_posted
+        review_at = body.index(fake_review.review_to_return)
+        checks_at = body.index("**Checks run in the sandbox (1 check):**")
+        assert review_at < checks_at  # below the model's text, written by the host
+        assert "- 🔴 bug confirmed (test failed): `test_repro::test_last_window`: `assert [1.5] == [1.5, 2.5]`" in body
+
+    def test_no_checks_means_no_checks_section(self, post_webhook, opened, fake_server, fake_review):
+        post_webhook("pull_request", opened, delivery="delivery-29")
+
+        (_, _, body), = fake_server.comments_posted
+        assert "Checks run" not in body
 
     def test_comment_header_shows_the_parsed_size(self, post_webhook, opened, fake_server, fake_review):
         # The default fake diff is 16_multi_file (3 files, +3 / -2, matching git --numstat).
