@@ -64,19 +64,26 @@ async def prepare_workspace(
 
 
 async def run_test_in(
-    workspace: Workspace, test_code: str, *, limits: Limits = DEFAULT_LIMITS, image: str = SANDBOX_IMAGE
+    workspace: Workspace,
+    test_code: str,
+    *,
+    tmp_root: Path | None = None,
+    limits: Limits = DEFAULT_LIMITS,
+    image: str = SANDBOX_IMAGE,
 ) -> CheckResult:
     """Run one test against a prepared workspace, in a fresh container. Raises SandboxError only for docker problems.
 
     A fresh container per test keeps the evidence independent: one test's
     leftovers (processes, /tmp files, a rewritten report) can't reach the next.
+    The test's files go in a new directory inside `tmp_root` (the system temp
+    directory if None) and are deleted afterwards.
     """
-    root = Path(tempfile.mkdtemp(prefix="check-"))  # 0700
+    root = Path(tempfile.mkdtemp(prefix="check-", dir=tmp_root))  # 0700
     try:
         try:
             check, out = prepare_check_dirs(root, test_code)
         except InvalidTestError as err:
-            return _error_result(str(err))
+            return error_result(str(err))
         raw = await run_test(workspace.src, workspace.deps, check, out, limits=limits, image=image)
         return _interpret(raw, limits)
     finally:
@@ -104,7 +111,7 @@ async def run_check(
             return await run_test_in(workspace, test_code, limits=limits, image=image)
         except (SandboxError, GitHubAPIError) as err:
             logger.warning("run_check %s@%s: %s", repo, head_sha[:7], err)
-            return _error_result(f"sandbox unavailable: {err}")
+            return error_result(f"sandbox unavailable: {err}")
     finally:
         await asyncio.to_thread(remove_tree, root, image=image)
 
@@ -177,7 +184,8 @@ def _result(status: CheckStatus, raw: RawRun, note: str, report: JUnitReport | N
     )
 
 
-def _error_result(reason: str) -> CheckResult:
+def error_result(reason: str) -> CheckResult:
+    """A CheckResult with status="error" and no test counts: no verdict could be produced."""
     return CheckResult(
         status="error", passed=0, failed=0, errors=0, skipped=0, failures=[], duration_s=0.0, output_tail=reason[-2048:]
     )

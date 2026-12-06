@@ -59,15 +59,11 @@ class RawRun:
     junit: bytes | None  # /out/junit.xml as read by the host; None if missing or refused
 
 
-def prepare_check_dirs(root: Path, test_code: str) -> tuple[Path, Path]:
-    """Create `root/check/test_repro.py` and an empty `root/out`. Returns (check, out).
+def validate_test_code(test_code: str) -> bytes:
+    """The test as UTF-8 bytes, or InvalidTestError if it is empty, too big, or doesn't compile.
 
-    `root` is a fresh 0700 temporary directory. The test is written there, never
-    into the PR's source: the source is attacker-controlled, and an entry with
-    the right name could be a symlink that our write would follow.
-
-    The test is compiled first. compile() only parses, it doesn't run anything,
-    so a syntax error is reported without starting a container.
+    compile() only parses, it doesn't run anything, so a syntax error is
+    reported without starting a container.
     """
     if not test_code.strip():
         raise InvalidTestError("test_code is empty")
@@ -81,7 +77,18 @@ def prepare_check_dirs(root: Path, test_code: str) -> tuple[Path, Path]:
         compile(test_code, TEST_FILE, "exec", dont_inherit=True)
     except (SyntaxError, ValueError, RecursionError) as err:  # ValueError: NUL bytes; RecursionError: deep nesting
         raise InvalidTestError(f"test_code does not compile: {err}") from err
+    return encoded
 
+
+def prepare_check_dirs(root: Path, test_code: str) -> tuple[Path, Path]:
+    """Create `root/check/test_repro.py` and an empty `root/out`. Returns (check, out).
+
+    `root` is a fresh 0700 temporary directory. The test is written there, never
+    into the PR's source: the source is attacker-controlled, and an entry with
+    the right name could be a symlink that our write would follow.
+    Raises InvalidTestError (see validate_test_code) before creating anything.
+    """
+    encoded = validate_test_code(test_code)
     check = root / "check"
     out = root / "out"
     check.mkdir()
