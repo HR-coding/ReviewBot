@@ -355,7 +355,7 @@ class TestPostedComment:
         review_at = body.index(fake_review.review_to_return)
         checks_at = body.index("**Checks run in the sandbox (1 check):**")
         assert review_at < checks_at  # below the model's text, written by the host
-        assert "- 🔴 bug confirmed (test failed): `test_repro::test_last_window`: `assert [1.5] == [1.5, 2.5]`" in body
+        assert "- 🔴 bug confirmed (1 test failed)\n  - `test_repro::test_last_window`: `assert [1.5] == [1.5, 2.5]`" in body
 
     def test_no_checks_means_no_checks_section(self, post_webhook, opened, fake_server, fake_review):
         post_webhook("pull_request", opened, delivery="delivery-29")

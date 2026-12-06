@@ -313,12 +313,18 @@ class TestChecksSection:
 
     def test_lists_each_check_from_its_real_result(self):
         hostile = check_result("failed").model_copy(
-            update={"failures": [Failure(name="t", message="boom `@admin`\nsecond line", trace="")]}
+            update={
+                "failed": 2,
+                "failures": [
+                    Failure(name="t", message="boom `@admin`\nsecond line", trace=""),
+                    Failure(name="u", message="assert 1 == 2", trace=""),
+                ],
+            }
         )
         section = checks_section(
             [CheckRecord(TEST, hostile), CheckRecord(TEST, check_result("passed")), CheckRecord(TEST, check_result("error"))]
         )
         assert section.startswith("\n\n**Checks run in the sandbox (3 checks):**\n")
-        assert "- 🔴 bug confirmed (test failed): `t`: `boom '@admin' second line`" in section
+        assert "- 🔴 bug confirmed (2 tests failed)\n  - `t`: `boom '@admin' second line`\n  - `u`: `assert 1 == 2`" in section
         assert "- ⚪ not confirmed (test passed)" in section
         assert "- ⚠️ no verdict (error): `[pytest exit code 2]`" in section

@@ -42,6 +42,7 @@ PINNED_ARGUMENTS = ("repo", "pr_number", "head_sha")
 MAX_ROUNDS = 8  # model turns that may call tools; then one last turn without tools
 MAX_RUN_CHECKS = 3  # tests that reach the sandbox (each may take minutes)
 MAX_TOOL_OUTPUT_CHARS = 60_000  # text sent back to the model per tool call
+MAX_LISTED_FAILURES = 5  # failing tests named per check in the comment
 
 # generate(contents, config) -> response. nodes.generate in production; tests script the model.
 GenerateFn = Callable[[list[types.Content], types.GenerateContentConfig], Awaitable[types.GenerateContentResponse]]
@@ -299,9 +300,14 @@ def checks_section(checks: list[CheckRecord]) -> str:
     for check in checks:
         result = check.result
         if result.status == "failed":
-            first = result.failures[0] if result.failures else None
-            detail = f": `{_one_line(first.name)}`: `{_one_line(first.message)}`" if first else ""
-            lines.append(f"- 🔴 bug confirmed (test failed){detail}")
+            # One check may hold several tests: name every one that failed, so each
+            # "verified" claim in the review can be matched to a real failure.
+            noun = "test" if result.failed == 1 else "tests"
+            lines.append(f"- 🔴 bug confirmed ({result.failed} {noun} failed)")
+            for failure in result.failures[:MAX_LISTED_FAILURES]:
+                lines.append(f"  - `{_one_line(failure.name)}`: `{_one_line(failure.message)}`")
+            if len(result.failures) > MAX_LISTED_FAILURES:
+                lines.append(f"  - …and {len(result.failures) - MAX_LISTED_FAILURES} more")
         elif result.status == "passed":
             lines.append("- ⚪ not confirmed (test passed)")
         else:
