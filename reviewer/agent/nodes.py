@@ -87,7 +87,7 @@ class ReviewError(Exception):
         super().__init__(f"{prefix}: {message}")
 
 
-def _wrap_diff(diff: str) -> str:
+def wrap_diff(diff: str) -> str:
     """Put the diff inside the <untrusted_diff> delimiters.
 
     A closing tag inside the diff itself would let the author "end" the data
@@ -110,6 +110,49 @@ def _http_options() -> types.HttpOptions:
     )
 
 
+async def generate(
+    contents: types.ContentListUnion | types.ContentListUnionDict, config: types.GenerateContentConfig
+) -> types.GenerateContentResponse:
+    """One Gemini call with our timeout and retries. Raises ReviewError on any API failure.
+
+    Shared by review_diff and the tool loop in mcp_host.py.
+    """
+    api_key = settings.gemini_api_key.get_secret_value()
+    if not api_key:
+        raise ReviewError("GEMINI_API_KEY is not set")
+
+    try:
+        # `.aio` is the async client: a blocking call here would freeze the
+        # event loop (and every other webhook) for the whole LLM call.
+        client = genai.Client(api_key=api_key, http_options=_http_options())
+        async with client.aio as aclient:
+            return await aclient.models.generate_content(
+                model=settings.gemini_model,
+                contents=contents,
+                config=config,
+            )
+    except errors.APIError as err:
+        # err.message is Google's error text; it never contains the API key.
+        logger.error("Gemini API error: status=%s %s", err.code, err.message)
+        raise ReviewError(err.message or str(err), status_code=err.code) from err
+    except (httpx2.HTTPError, httpx.HTTPError, TimeoutError) as err:
+        # Network errors / timeouts (the SDK uses httpx2). Anything else is a bug
+        # in our code: let it propagate so the task logs the full traceback.
+        logger.error("Gemini request failed: %s", type(err).__name__)
+        raise ReviewError(f"{type(err).__name__}: {err}") from err
+
+
+def response_text(response: types.GenerateContentResponse) -> str:
+    """The model's answer, stripped. Raises ReviewError if it is empty."""
+    text = response.text
+    if not text or not text.strip():
+        # Blocked by safety filters, or the token limit was used up (often by
+        # thinking): posting "" would be a blank comment, so treat it as a failure.
+        reason = response.candidates[0].finish_reason if response.candidates else "no candidates"
+        raise ReviewError(f"empty response from model (finish_reason={reason})")
+    return text.strip()
+
+
 async def review_diff(diff: str) -> str:
     """Review a unified diff with Gemini and return GitHub-ready Markdown.
 
@@ -126,10 +169,6 @@ async def review_diff(diff: str) -> str:
             f"{MAX_DIFF_CHARS:,} limit. Split the PR into smaller ones to get a review."
         )
 
-    api_key = settings.gemini_api_key.get_secret_value()
-    if not api_key:
-        raise ReviewError("GEMINI_API_KEY is not set")
-
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
         temperature=0.2,  # low: we want consistent findings, not creative writing
@@ -138,32 +177,5 @@ async def review_diff(diff: str) -> str:
         # (it also logs "AFC is enabled" on every call).
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
     )
-
-    try:
-        # `.aio` is the async client: a blocking call here would freeze the
-        # event loop (and every other webhook) for the whole LLM call.
-        client = genai.Client(api_key=api_key, http_options=_http_options())
-        async with client.aio as aclient:
-            response = await aclient.models.generate_content(
-                model=settings.gemini_model,
-                contents=_wrap_diff(diff),
-                config=config,
-            )
-    except errors.APIError as err:
-        # err.message is Google's error text; it never contains the API key.
-        logger.error("Gemini API error: status=%s %s", err.code, err.message)
-        raise ReviewError(err.message or str(err), status_code=err.code) from err
-    except (httpx2.HTTPError, httpx.HTTPError, TimeoutError) as err:
-        # Network errors / timeouts (the SDK uses httpx2). Anything else is a bug
-        # in our code: let it propagate so the task logs the full traceback.
-        logger.error("Gemini request failed: %s", type(err).__name__)
-        raise ReviewError(f"{type(err).__name__}: {err}") from err
-
-    text = response.text
-    if not text or not text.strip():
-        # Blocked by safety filters, or the token limit was used up (often by
-        # thinking): posting "" would be a blank comment, so treat it as a failure.
-        reason = response.candidates[0].finish_reason if response.candidates else "no candidates"
-        raise ReviewError(f"empty response from model (finish_reason={reason})")
-
-    return text.strip()
+    response = await generate(wrap_diff(diff), config)
+    return response_text(response)
