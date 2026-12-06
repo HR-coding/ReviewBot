@@ -214,6 +214,64 @@ class TestGetFileContent:
         assert message in text_of(result)
 
 
+
+def comment_api(requests: list[httpx.Request], existing: list[dict] | None = None):
+    """GitHub's side of an upsert: who am I, the PR's comments, then POST or PATCH."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/user":
+            return httpx.Response(200, json={"login": "review-bot"})
+        if request.method == "GET":
+            return httpx.Response(200, json=existing or [])
+        return httpx.Response(201 if request.method == "POST" else 200, json={"html_url": "https://github.com/c/1"})
+
+    return handler
+
+
+@pytest.mark.anyio
+class TestPostReviewComment:
+    async def post(self, handler, requests, base, **arguments):
+        server = make_server(handler, requests, base)
+        arguments = {"repo": "owner/name", "pr_number": 7, "body": "### Review\nLooks fine.", **arguments}
+        async with Client(server, raise_exceptions=True) as client:
+            return await client.call_tool("post_review_comment", arguments)
+
+    async def test_posts_the_review_and_returns_its_url(self, requests, base):
+        result = await self.post(comment_api(requests), requests, base)
+        assert not result.is_error
+        assert result.structured_content == {"url": "https://github.com/c/1"}
+        post = requests[-1]
+        assert (post.method, post.url.path) == ("POST", "/repos/owner/name/issues/7/comments")
+        assert "### Review" in post.read().decode()
+
+    async def test_replaces_the_bots_previous_review(self, requests, base):
+        mine = {"id": 42, "user": {"login": "review-bot"}, "body": "<!-- pr-reviewer -->\nold review"}
+        result = await self.post(comment_api(requests, [mine]), requests, base)
+        assert not result.is_error
+        assert (requests[-1].method, requests[-1].url.path) == ("PATCH", "/repos/owner/name/issues/comments/42")
+
+    @pytest.mark.parametrize("arguments", [{"body": ""}, {"body": "x" * 65_001}, {"repo": "../x"}, {"pr_number": 0}])
+    async def test_invalid_arguments_never_reach_github(self, requests, base, arguments):
+        result = await self.post(comment_api(requests), requests, base, **arguments)
+        assert result.is_error
+        assert requests == []
+
+    async def test_github_error_is_reported(self, requests, base):
+        result = await self.post(lambda _request: httpx.Response(403, json={"message": "Forbidden"}), requests, base)
+        assert result.is_error
+        assert "could not post the review on owner/name#7" in text_of(result)
+
+    async def test_annotations_mark_reads_and_the_write(self, server):
+        async with Client(server, raise_exceptions=True) as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        for name in ("get_pr_diff", "get_file_content"):
+            read = tools[name].annotations
+            assert read is not None and read.read_only_hint is True
+        write = tools["post_review_comment"].annotations
+        assert write is not None
+        assert (write.read_only_hint, write.destructive_hint, write.idempotent_hint) == (False, True, True)
+
+
 @pytest.mark.anyio
 class TestLifespan:
     async def test_startup_cleans_up_and_shutdown_removes_its_directory(self, requests, base):
