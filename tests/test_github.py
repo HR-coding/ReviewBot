@@ -549,8 +549,8 @@ class TestUpsertComment:
 class TestDownloadTarball:
     """`download_tarball` follows GitHub's redirect, never leaks the token, and enforces the byte cap."""
 
-    SHA = "90b0cdc93e002cd655d651df9133e1e4c1773e4f"
-    CODELOAD = "https://codeload.github.com/HR-coding/pr-reviewer-sandbox/legacy.tar.gz/90b0cdc"
+    SHA = "1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e"
+    CODELOAD = "https://codeload.github.com/octo-org/sample-repo/legacy.tar.gz/1f0e9d8"
 
     def redirecting(self, final: httpx.Response):
         """GitHub's real shape: api.github.com answers 302 → codeload serves the bytes."""
@@ -568,12 +568,12 @@ class TestDownloadTarball:
     async def test_follows_the_redirect_and_returns_the_bytes(self, make_client):
         handler, requests = self.redirecting(httpx.Response(200, content=b"TARBALL"))
         async with make_client(handler) as gh:
-            data = await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
+            data = await gh.download_tarball("octo-org/sample-repo", self.SHA, max_bytes=100)
 
         assert data == b"TARBALL"
         assert [r.url.path for r in requests] == [
-            f"/repos/HR-coding/pr-reviewer-sandbox/tarball/{self.SHA}",
-            "/HR-coding/pr-reviewer-sandbox/legacy.tar.gz/90b0cdc",
+            f"/repos/octo-org/sample-repo/tarball/{self.SHA}",
+            "/octo-org/sample-repo/legacy.tar.gz/1f0e9d8",
         ]
 
     @pytest.mark.anyio
@@ -581,7 +581,7 @@ class TestDownloadTarball:
         # The token goes to api.github.com only; httpx drops it on a cross-host redirect.
         handler, requests = self.redirecting(httpx.Response(200, content=b"x"))
         async with make_client(handler) as gh:
-            await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
+            await gh.download_tarball("octo-org/sample-repo", self.SHA, max_bytes=100)
 
         api, codeload = requests
         assert api.headers["authorization"] == f"Bearer {TOKEN}"
@@ -592,7 +592,7 @@ class TestDownloadTarball:
         handler, _ = self.redirecting(httpx.Response(200, content=b"x" * 101))
         async with make_client(handler) as gh:
             with pytest.raises(ResponseTooLargeError, match="101 bytes"):
-                await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
+                await gh.download_tarball("octo-org/sample-repo", self.SHA, max_bytes=100)
 
     @pytest.mark.anyio
     async def test_streamed_size_over_the_cap_is_refused(self, make_client):
@@ -607,7 +607,7 @@ class TestDownloadTarball:
         handler, _ = self.redirecting(httpx.Response(200, content=endless()))
         async with make_client(handler) as gh:
             with pytest.raises(ResponseTooLargeError, match="while downloading"):
-                await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=200)
+                await gh.download_tarball("octo-org/sample-repo", self.SHA, max_bytes=200)
         assert len(sent) < 10  # stopped right after the cap, not after the whole stream
 
     @pytest.mark.anyio
@@ -617,7 +617,7 @@ class TestDownloadTarball:
 
         async with make_client(handler) as gh:
             with pytest.raises(GitHubAPIError) as info:
-                await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
+                await gh.download_tarball("octo-org/sample-repo", self.SHA, max_bytes=100)
         assert info.value.status_code == 404
         assert "Not Found" in info.value.message
 
@@ -628,12 +628,12 @@ class TestDownloadTarball:
 
         async with make_client(handler) as gh:
             with pytest.raises(GitHubAPIError) as info:
-                await gh.download_tarball("HR-coding/pr-reviewer-sandbox", self.SHA, max_bytes=100)
+                await gh.download_tarball("octo-org/sample-repo", self.SHA, max_bytes=100)
         assert isinstance(info.value.__cause__, httpx.ConnectError)
 
 
 class TestIsValidRepo:
-    @pytest.mark.parametrize("repo", ["HR-coding/pr-reviewer-sandbox", "a/b", "org/.github", "o/name_with.dots-1"])
+    @pytest.mark.parametrize("repo", ["octo-org/sample-repo", "a/b", "org/.github", "o/name_with.dots-1"])
     def test_valid(self, repo):
         assert is_valid_repo(repo)
 
@@ -656,7 +656,7 @@ class TestIsValidRepo:
         assert not is_valid_repo(repo)
 
 
-SHA = "90b0cdc93e002cd655d651df9133e1e4c1773e4f"
+SHA = "1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e"
 
 
 def file_json(data: bytes, *, path: str = "stats.py", **overrides: Any) -> dict:
@@ -727,7 +727,7 @@ class TestGetFile:
     async def test_missing_file_has_its_own_error(self, make_client):
         handler, _ = self.answering(httpx.Response(404, json={"message": "Not Found"}))
         async with make_client(handler) as gh:
-            with pytest.raises(FileNotFoundInRepoError, match="nope.py does not exist at 90b0cdc") as info:
+            with pytest.raises(FileNotFoundInRepoError, match="nope.py does not exist at 1f0e9d8") as info:
                 await gh.get_file("owner/name", SHA, "nope.py", max_bytes=1000)
         assert info.value.status_code == 404
 

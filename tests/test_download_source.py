@@ -22,8 +22,8 @@ from reviewer.github import GitHubClient
 from reviewer.sandbox.data_models import Limits
 from reviewer.sandbox.download_source import UnsafeArchiveError, extract_safely, fetch_source
 
-TOP = "HR-coding-pr-reviewer-sandbox-90b0cdc"
-SHA = "90b0cdc93e002cd655d651df9133e1e4c1773e4f"
+TOP = "octo-org-sample-repo-1f0e9d8"
+SHA = "1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e"
 
 
 def make_tar(*entries: tuple, gzip: bool = True) -> bytes:
@@ -244,9 +244,9 @@ class TestFetchSource:
     @pytest.mark.parametrize(
         ("repo", "sha", "match"),
         [
-            ("HR-coding/pr-reviewer-sandbox", "90b0cdc", "40-character"),  # short sha
-            ("HR-coding/pr-reviewer-sandbox", "../../user", "40-character"),  # path injection
-            ("HR-coding/pr-reviewer-sandbox/../x", SHA, "owner/name"),
+            ("octo-org/sample-repo", "1f0e9d8", "40-character"),  # short sha
+            ("octo-org/sample-repo", "../../user", "40-character"),  # path injection
+            ("octo-org/sample-repo/../x", SHA, "owner/name"),
             ("../x", SHA, "owner/name"),  # one slash, but ".." would leave /repos/
             ("owner/..", SHA, "owner/name"),
         ],
@@ -269,6 +269,6 @@ class TestFetchSource:
             return httpx.Response(200, content=archive)
 
         async with GitHubClient("t", transport=httpx.MockTransport(handler)) as gh:
-            await fetch_source("HR-coding/pr-reviewer-sandbox", SHA, dest, gh=gh)
+            await fetch_source("octo-org/sample-repo", SHA, dest, gh=gh)
 
         assert (dest / "stats.py").read_text() == "def f(): pass\n"

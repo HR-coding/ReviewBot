@@ -99,7 +99,7 @@ class TestGetPRDiff:
         assert "could not fetch the diff of owner/name#99" in result.content[0].text  # type: ignore[union-attr]
 
 
-SHA = "90b0cdc93e002cd655d651df9133e1e4c1773e4f"
+SHA = "1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e"
 FIVE_LINES = b"one\ntwo\nthree\nfour\nfive\n"
 
 
@@ -197,14 +197,14 @@ class TestGetFileContent:
     @pytest.mark.parametrize(
         ("response", "message"),
         [
-            (httpx.Response(404, json={"message": "Not Found"}), "stats.py does not exist at 90b0cdc"),
+            (httpx.Response(404, json={"message": "Not Found"}), "stats.py does not exist at 1f0e9d8"),
             (httpx.Response(200, json=[{"name": "a.py"}]), "stats.py is a directory"),
             (httpx.Response(200, json={"type": "submodule", "size": 0}), "is a submodule"),
             (
                 httpx.Response(200, json={"type": "file", "size": MAX_FILE_BYTES + 1, "encoding": "base64", "content": ""}),
                 f"over the {MAX_FILE_BYTES}-byte cap",
             ),
-            (httpx.Response(500, text="boom"), "could not fetch stats.py from owner/name@90b0cdc"),
+            (httpx.Response(500, text="boom"), "could not fetch stats.py from owner/name@1f0e9d8"),
         ],
     )
     async def test_github_problems_are_shown_to_the_model(self, requests, base, response, message):
