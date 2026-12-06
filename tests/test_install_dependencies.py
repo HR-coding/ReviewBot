@@ -9,7 +9,6 @@ access to PyPI; they are skipped by default. Run them with:
 import os
 from pathlib import Path
 
-import docker
 import pytest
 
 from reviewer.sandbox.docker_helpers import SANDBOX_IMAGE
@@ -21,6 +20,7 @@ from reviewer.sandbox.install_dependencies import (
     install_deps,
 )
 from reviewer.sandbox.data_models import Limits, SandboxError
+from sandbox_helpers import docker_ready
 
 
 class TestCheckRequirements:
@@ -149,20 +149,8 @@ class TestInstallDepsOffline:
             await install_deps(src, deps)
 
 
-def _docker_ready() -> bool:
-    try:
-        client = docker.from_env()
-        try:
-            client.images.get(SANDBOX_IMAGE)
-            return True
-        finally:
-            client.close()
-    except Exception:
-        return False
-
-
 @pytest.mark.docker
-@pytest.mark.skipif(not _docker_ready(), reason=f"needs docker and the {SANDBOX_IMAGE} image")
+@pytest.mark.skipif(not docker_ready(), reason=f"needs docker and the {SANDBOX_IMAGE} image")
 class TestInstallDepsDocker:
     @pytest.fixture
     def dirs(self, tmp_path: Path) -> tuple[Path, Path]:

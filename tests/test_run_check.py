@@ -29,6 +29,7 @@ from reviewer.sandbox.run_repro_test import (
     run_test,
 )
 from reviewer.sandbox.run_check import Workspace, _interpret, run_check, run_test_in
+from sandbox_helpers import E2E_HEAD_SHA, E2E_REPO, E2E_SKIP_REASON, docker_ready, e2e_ready, real_github_token
 
 
 class TestPrepareCheckDirs:
@@ -154,27 +155,15 @@ class TestInterpret:
         assert "not_a_module" in result.failures[0].trace
 
 
-def _docker_ready() -> bool:
-    try:
-        client = docker.from_env()
-        try:
-            client.images.get(SANDBOX_IMAGE)
-            return True
-        finally:
-            client.close()
-    except Exception:
-        return False
-
-
 @pytest.mark.docker
-@pytest.mark.skipif(not _docker_ready(), reason=f"needs docker and the {SANDBOX_IMAGE} image")
+@pytest.mark.skipif(not docker_ready(), reason=f"needs docker and the {SANDBOX_IMAGE} image")
 class TestRunTest:
     @pytest.fixture
     def root(self, tmp_path: Path) -> Path:
         os.chmod(tmp_path, 0o700)  # like run_check's TemporaryDirectory
         for name in ("src", "deps"):
             (tmp_path / name).mkdir()
-        # A tiny "PR": the off-by-one from PR #1's stats.py, plus a correct function.
+        # A tiny "PR": an off-by-one in moving_average, plus a correct function.
         (tmp_path / "src" / "stats.py").write_text(
             textwrap.dedent(
                 """
@@ -376,29 +365,16 @@ class TestRunTest:
         assert result.status == "error" and "does not compile" in result.output_tail
 
 
-def _github_token() -> str | None:
-    """The real token from .env. conftest.py puts a fake one in os.environ for every other test."""
-    from dotenv import dotenv_values
-
-    env_file = Path(__file__).resolve().parent.parent / ".env"
-    token = dotenv_values(env_file).get("GITHUB_TOKEN") if env_file.is_file() else None
-    return token if token and token != os.environ.get("GITHUB_TOKEN") else None
-
-
-PR1_REPO = "HR-coding/pr-reviewer-sandbox"
-PR1_HEAD = "90b0cdc93e002cd655d651df9133e1e4c1773e4f"
-
-
 @pytest.mark.docker
-@pytest.mark.skipif(not _docker_ready() or _github_token() is None, reason="needs docker, the image and GITHUB_TOKEN")
-class TestRunCheckOnPR1:
-    """End to end: the real PR #1 of the sandbox repo at its head sha, fetched from GitHub."""
+@pytest.mark.skipif(not e2e_ready(), reason=E2E_SKIP_REASON)
+class TestRunCheckEndToEnd:
+    """End to end: the commit configured in .env (E2E_REPO / E2E_HEAD_SHA), fetched from GitHub."""
 
     @pytest.fixture
     async def gh(self):
         from reviewer.github import GitHubClient
 
-        async with GitHubClient(_github_token() or "") as client:
+        async with GitHubClient(real_github_token() or "") as client:
             yield client
 
     @pytest.mark.anyio
@@ -410,7 +386,7 @@ class TestRunCheckOnPR1:
                 assert moving_average([1.0, 2.0, 3.0, 4.0], 2) == [1.5, 2.5, 3.5]
             """
         )
-        result = await run_check(PR1_REPO, PR1_HEAD, test, gh=gh)
+        result = await run_check(E2E_REPO, E2E_HEAD_SHA, test, gh=gh)
         assert result.status == "failed", result.output_tail
         assert (result.passed, result.failed, result.errors, result.skipped) == (0, 1, 0, 0)
         assert result.failures[0].name == "test_repro::test_includes_the_last_window"
@@ -420,11 +396,11 @@ class TestRunCheckOnPR1:
     @pytest.mark.anyio
     async def test_correct_behaviour_passes(self, gh):
         test = "from stats import moving_average\ndef test_first():\n    assert moving_average([1.0, 2.0, 3.0, 4.0], 2)[0] == 1.5\n"
-        result = await run_check(PR1_REPO, PR1_HEAD, test, gh=gh)
+        result = await run_check(E2E_REPO, E2E_HEAD_SHA, test, gh=gh)
         assert result.status == "passed", result.output_tail
 
     @pytest.mark.anyio
     async def test_unknown_sha_is_an_error_not_an_exception(self, gh):
-        result = await run_check(PR1_REPO, "f" * 40, "def test_x():\n    assert True\n", gh=gh)
+        result = await run_check(E2E_REPO, "f" * 40, "def test_x():\n    assert True\n", gh=gh)
         assert result.status == "error"
         assert "sandbox unavailable" in result.output_tail
