@@ -311,6 +311,12 @@ class TestChecksSection:
     def test_no_checks_adds_nothing(self):
         assert checks_section([]) == ""
 
+    def test_long_failure_lists_are_capped(self):
+        many = [Failure(name=f"t{i}", message="x", trace="") for i in range(8)]
+        section = checks_section([CheckRecord(TEST, check_result("failed").model_copy(update={"failed": 8, "failures": many}))])
+        assert "`t4`" in section and "`t5`" not in section
+        assert "  - …and 3 more" in section
+
     def test_lists_each_check_from_its_real_result(self):
         hostile = check_result("failed").model_copy(
             update={
