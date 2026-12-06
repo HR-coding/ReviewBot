@@ -10,6 +10,7 @@ from typing import Annotated
 from pydantic import AfterValidator, Field
 
 from reviewer.github import is_valid_repo, is_valid_repo_path, is_valid_sha
+from reviewer.sandbox.run_repro_test import MAX_TEST_CODE_BYTES
 
 
 def _check_repo(repo: str) -> str:
@@ -38,3 +39,9 @@ RepoPath = Annotated[
 ]
 StartLine = Annotated[int | None, Field(ge=1, description="First line to return (1-based). Omit for line 1.")]
 EndLine = Annotated[int | None, Field(ge=1, description="Last line to return (inclusive). Omit for the last line.")]
+
+# Length in characters here; the byte cap and the compile check run in the tool.
+TestCode = Annotated[
+    str,
+    Field(min_length=1, max_length=MAX_TEST_CODE_BYTES, description="The complete pytest file (test_repro.py)"),
+]

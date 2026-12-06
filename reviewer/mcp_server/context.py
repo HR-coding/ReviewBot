@@ -8,6 +8,7 @@ from pathlib import Path
 
 from mcp.server import MCPServer
 from reviewer.github import GitHubClient
+from reviewer.mcp_server.workspaces import PrepareFn, WorkspaceCache
 from reviewer.sandbox.work_dir import WorkDir, remove_abandoned_work_dirs
 
 # Test containers running at once. Each may use 1 CPU and 512 MB (see Limits).
@@ -21,12 +22,14 @@ class AppContext:
     gh: GitHubClient
     work_dir: Path  # this server's own directory; sandbox files go inside it
     container_slots: asyncio.Semaphore  # take one before starting a test container
+    workspaces: WorkspaceCache  # prepared source + dependencies per (repo, sha)
 
 
 def make_lifespan(
     make_github: Callable[[], GitHubClient],
     base: Path,
     sweep_containers: Callable[[], int],
+    make_prepare: Callable[[GitHubClient], PrepareFn],
 ) -> Callable[[MCPServer[AppContext]], AbstractAsyncContextManager[AppContext]]:
     """The server's lifespan: clean up after dead servers, create our own state, remove it at shutdown."""
 
@@ -40,7 +43,16 @@ def make_lifespan(
         work_dir = await asyncio.to_thread(WorkDir.create, base)
         try:
             async with make_github() as gh:
-                yield AppContext(gh=gh, work_dir=work_dir.path, container_slots=asyncio.Semaphore(MAX_TEST_CONTAINERS))
+                workspaces = WorkspaceCache(work_dir.path / "workspaces", make_prepare(gh))
+                try:
+                    yield AppContext(
+                        gh=gh,
+                        work_dir=work_dir.path,
+                        container_slots=asyncio.Semaphore(MAX_TEST_CONTAINERS),
+                        workspaces=workspaces,
+                    )
+                finally:
+                    await workspaces.close()
         finally:
             # Shutdown, also after an error. A crash or kill -9 skips this; the
             # next server's startup sweep removes what was left.
