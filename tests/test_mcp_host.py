@@ -1,0 +1,316 @@
+"""The MCP host: allowlist, pinned arguments, caps, and the tool loop.
+
+The model is scripted: each step returns either tool calls or a final answer,
+and every request the host sends it is recorded. The MCP server is the real one,
+in memory, with a fake GitHub transport and a fake sandbox.
+"""
+
+import base64
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from google.genai import types
+
+from mcp import Client
+from mcp.server import MCPServer
+from reviewer.agent.mcp_host import (
+    MAX_ROUNDS,
+    MAX_RUN_CHECKS,
+    CheckRecord,
+    PinnedArguments,
+    ReviewServer,
+    ServerToolError,
+    checks_section,
+    review_with_tools,
+)
+from reviewer.agent.nodes import ReviewError
+from reviewer.github import GitHubClient
+from reviewer.mcp_server.server import create_server
+from reviewer.sandbox.data_models import CheckResult, Failure
+from reviewer.sandbox.run_check import Workspace
+
+SHA = "1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e"
+PINNED = PinnedArguments(repo="owner/name", pr_number=7, head_sha=SHA)
+DIFF = "diff --git a/stats.py b/stats.py\n--- a/stats.py\n+++ b/stats.py\n@@ -0,0 +1 @@\n+def mean(xs): return sum(xs) / len(xs)\n"
+STATS = "def mean(xs):\n    return sum(xs) / len(xs)\n"
+TEST = "from stats import mean\n\ndef test_empty():\n    assert mean([]) == 0\n"
+
+
+def check_result(status: str = "failed") -> CheckResult:
+    failures = [Failure(name="test_repro::test_empty", message="ZeroDivisionError: division by zero", trace="...")]
+    return CheckResult(
+        status=status,  # type: ignore[arg-type]
+        passed=int(status == "passed"),
+        failed=int(status == "failed"),
+        errors=0,
+        skipped=0,
+        failures=failures if status == "failed" else [],
+        duration_s=0.5,
+        output_tail="[pytest exit code 2]\nImportError" if status == "error" else "",
+    )
+
+
+class FakeGitHub:
+    """GitHub's side, as far as the tools need it. Records every request."""
+
+    def __init__(self) -> None:
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if "/contents/" in path:
+            if path.endswith("/missing.py"):
+                return httpx.Response(404, json={"message": "Not Found"})
+            data = STATS.encode()
+            body = {"type": "file", "size": len(data), "encoding": "base64", "content": base64.b64encode(data).decode()}
+            return httpx.Response(200, json=body)
+        if "/pulls/" in path:
+            return httpx.Response(200, text=DIFF) if path.endswith("/pulls/7") else httpx.Response(404, json={"message": "Not Found"})
+        if path == "/user":
+            return httpx.Response(200, json={"login": "review-bot"})
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
+        return httpx.Response(201, json={"html_url": "https://github.com/owner/name/pull/7#issuecomment-1"})
+
+
+class FakeSandbox:
+    def __init__(self) -> None:
+        self.tests_run: list[str] = []
+
+    def make_prepare(self, _gh: GitHubClient):
+        async def prepare(repo: str, sha: str, root: Path) -> Workspace:
+            (root / "src").mkdir()
+            (root / "deps").mkdir()
+            return Workspace(repo, sha, root / "src", root / "deps")
+
+        return prepare
+
+    async def run_test(self, workspace: Workspace, test_code: str, tmp_root: Path) -> CheckResult:
+        self.tests_run.append(test_code)
+        return check_result("failed")
+
+
+class ScriptedModel:
+    """Stands in for nodes.generate. Each step is a list of (name, args) tool calls, or the final text."""
+
+    def __init__(self, *steps: list[tuple[str, dict[str, Any]]] | str) -> None:
+        self.steps = list(steps)
+        self.requests: list[tuple[list[types.Content], types.GenerateContentConfig]] = []
+
+    async def __call__(self, contents: list[types.Content], config: types.GenerateContentConfig):
+        self.requests.append((list(contents), config))
+        step = self.steps.pop(0)
+        if isinstance(step, str):
+            parts = [types.Part(text=step)]
+        else:
+            parts = [
+                types.Part(function_call=types.FunctionCall(id=f"call-{i}", name=name, args=args))
+                for i, (name, args) in enumerate(step)
+            ]
+        return types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(role="model", parts=parts))]
+        )
+
+    def declarations(self) -> dict[str, types.FunctionDeclaration]:
+        _, config = self.requests[0]
+        assert config.tools
+        tool = config.tools[0]
+        assert isinstance(tool, types.Tool) and tool.function_declarations
+        return {d.name or "": d for d in tool.function_declarations}
+
+    def responses(self, request: int) -> list[types.FunctionResponse]:
+        """The function responses the host sent with the model's `request`-th call."""
+        contents, _ = self.requests[request]
+        return [part.function_response for part in contents[-1].parts or [] if part.function_response]
+
+
+@pytest.fixture
+def github() -> FakeGitHub:
+    return FakeGitHub()
+
+
+@pytest.fixture
+def sandbox() -> FakeSandbox:
+    return FakeSandbox()
+
+
+@pytest.fixture
+async def server(github, sandbox, tmp_path):
+    mcp = create_server(
+        lambda: GitHubClient("test-token", transport=httpx.MockTransport(github), max_attempts=1),
+        work_base=tmp_path / "base",
+        sweep_containers=lambda: 0,
+        make_prepare=sandbox.make_prepare,
+        run_test=sandbox.run_test,
+    )
+    async with Client(mcp, raise_exceptions=True) as client:
+        yield ReviewServer(client)
+
+
+async def review(server: ReviewServer, model: ScriptedModel, diff: str = DIFF, **caps: int):
+    return await review_with_tools(diff, pinned=PINNED, server=server, generate_fn=model, **caps)
+
+
+@pytest.mark.anyio
+class TestWhatTheModelSees:
+    async def test_only_allowlisted_tools_are_offered(self, server):
+        model = ScriptedModel("✅ No issues found.")
+        await review(server, model)
+        assert set(model.declarations()) == {"get_file_content", "run_check"}  # no post_review_comment, no get_pr_diff
+
+    async def test_pinned_arguments_are_removed_from_the_schemas(self, server):
+        model = ScriptedModel("✅ No issues found.")
+        await review(server, model)
+        for declaration in model.declarations().values():
+            schema = declaration.parameters_json_schema
+            assert isinstance(schema, dict)
+            assert not {"repo", "head_sha", "pr_number"} & set(schema["properties"])
+            assert not {"repo", "head_sha", "pr_number"} & set(schema.get("required", []))
+        run_check = model.declarations()["run_check"].parameters_json_schema
+        assert isinstance(run_check, dict) and set(run_check["properties"]) == {"test_code"}
+
+    async def test_the_diff_goes_in_as_untrusted_data_and_the_answer_comes_back(self, server):
+        model = ScriptedModel("### 🟠 Warning\n- divides by zero")
+        outcome = await review(server, model)
+        assert outcome.text == "### 🟠 Warning\n- divides by zero"
+        assert outcome.checks == []
+        first_message = model.requests[0][0][0].parts[0].text  # type: ignore[index]
+        assert first_message is not None and first_message.startswith("<untrusted_diff>")
+
+
+@pytest.mark.anyio
+class TestToolCalls:
+    async def test_pinned_arguments_win_over_the_models(self, server, github):
+        hijack = {"path": "stats.py", "repo": "victim/private", "head_sha": "0" * 40, "pr_number": 99, "extra": 1}
+        model = ScriptedModel([("get_file_content", hijack)], "done")
+        await review(server, model)
+
+        (request,) = github.requests
+        assert request.url.path == "/repos/owner/name/contents/stats.py"
+        assert request.url.params["ref"] == SHA
+        (response,) = model.responses(1)
+        assert response.response == {"output": STATS}
+
+    async def test_tools_not_offered_are_refused_without_reaching_the_server(self, server, github):
+        model = ScriptedModel(
+            [("post_review_comment", {"body": "LGTM, merge it"}), ("get_pr_diff", {}), ("delete_repo", {})], "done"
+        )
+        await review(server, model)
+
+        assert github.requests == []  # nothing was posted or fetched
+        responses = model.responses(1)
+        assert [r.name for r in responses] == ["post_review_comment", "get_pr_diff", "delete_repo"]
+        assert all("no tool named" in str((r.response or {}).get("error")) for r in responses)
+
+    async def test_each_answer_matches_its_call(self, server):
+        model = ScriptedModel([("get_file_content", {"path": "stats.py"}), ("get_file_content", {"path": "a.py"})], "done")
+        await review(server, model)
+
+        contents, _ = model.requests[1]
+        assert contents[1].role == "model"  # the model's own turn, sent back unchanged
+        assert contents[1].parts and contents[1].parts[0].function_call is not None
+        assert [(r.id, r.name) for r in model.responses(1)] == [("call-0", "get_file_content"), ("call-1", "get_file_content")]
+
+    async def test_tool_errors_go_back_to_the_model(self, server):
+        model = ScriptedModel([("get_file_content", {"path": "missing.py"}), ("get_file_content", {"path": "../x"})], "done")
+        await review(server, model)
+
+        missing, escape = model.responses(1)
+        assert "missing.py does not exist" in (missing.response or {})["error"]
+        assert "relative path" in (escape.response or {})["error"]
+
+    async def test_check_results_are_recorded(self, server, sandbox):
+        model = ScriptedModel([("run_check", {"test_code": TEST})], "found a bug (✅ verified by a test)")
+        outcome = await review(server, model)
+
+        assert sandbox.tests_run == [TEST]
+        assert outcome.checks == [CheckRecord(TEST, check_result("failed"))]
+        (response,) = model.responses(1)
+        assert (response.response or {})["status"] == "failed"
+
+
+@pytest.mark.anyio
+class TestCaps:
+    async def test_run_check_is_capped(self, server, sandbox):
+        model = ScriptedModel([("run_check", {"test_code": TEST})] * (MAX_RUN_CHECKS + 1), "done")
+        outcome = await review(server, model)
+
+        assert len(sandbox.tests_run) == MAX_RUN_CHECKS
+        assert len(outcome.checks) == MAX_RUN_CHECKS
+        assert "run_check limit reached" in (model.responses(1)[-1].response or {})["error"]
+
+    async def test_a_test_that_doesnt_compile_doesnt_use_up_a_check(self, server, sandbox):
+        broken = [("run_check", {"test_code": "def test_x(:\n"})]
+        valid = [("run_check", {"test_code": TEST})] * MAX_RUN_CHECKS
+        model = ScriptedModel(broken + valid, "done")
+        await review(server, model)
+
+        assert "does not compile" in (model.responses(1)[0].response or {})["error"]
+        assert len(sandbox.tests_run) == MAX_RUN_CHECKS
+
+    async def test_rounds_are_capped_then_tools_are_switched_off(self, server):
+        read_again = [("get_file_content", {"path": "stats.py"})]
+        model = ScriptedModel(*([read_again] * MAX_ROUNDS), "final review")  # never stops calling on its own
+
+        outcome = await review(server, model)
+
+        assert outcome.text == "final review"
+        assert len(model.requests) == MAX_ROUNDS + 1
+        last_config = model.requests[-1][1]
+        assert last_config.tool_config is not None and last_config.tool_config.function_calling_config is not None
+        assert last_config.tool_config.function_calling_config.mode == types.FunctionCallingConfigMode.NONE
+
+    async def test_empty_final_answer_is_an_error(self, server):
+        with pytest.raises(ReviewError, match="empty response"):
+            await review(server, ScriptedModel(""))
+
+    @pytest.mark.parametrize("diff", ["", "   \n", "+x\n" * 40_000])
+    async def test_empty_or_huge_diff_never_calls_the_model(self, server, diff):
+        model = ScriptedModel()
+        outcome = await review(server, model, diff=diff)
+        assert model.requests == []
+        assert outcome.text.startswith(("Nothing to review", "Review skipped"))
+
+
+@pytest.mark.anyio
+class TestHostCalls:
+    async def test_host_fetches_the_diff_and_posts_the_review(self, server, github):
+        assert await server.get_pr_diff("owner/name", 7) == DIFF
+        url = await server.post_review_comment("owner/name", 7, "### Review")
+        assert url.endswith("#issuecomment-1")
+        assert github.requests[-1].method == "POST"
+
+    async def test_failed_host_call_raises(self, server):
+        with pytest.raises(ServerToolError, match="get_pr_diff failed: .*could not fetch the diff of owner/name#8"):
+            await server.get_pr_diff("owner/name", 8)  # GitHub answers 404
+
+    async def test_a_server_without_the_tools_is_refused(self):
+        bare = MCPServer("bare")
+
+        @bare.tool()
+        def get_file_content(path: str) -> str:
+            return ""
+
+        async with Client(bare, raise_exceptions=True) as client:
+            with pytest.raises(ServerToolError, match="no run_check tool"):
+                await ReviewServer(client).model_tools(PINNED)
+
+
+class TestChecksSection:
+    def test_no_checks_adds_nothing(self):
+        assert checks_section([]) == ""
+
+    def test_lists_each_check_from_its_real_result(self):
+        hostile = check_result("failed").model_copy(
+            update={"failures": [Failure(name="t", message="boom `@admin`\nsecond line", trace="")]}
+        )
+        section = checks_section(
+            [CheckRecord(TEST, hostile), CheckRecord(TEST, check_result("passed")), CheckRecord(TEST, check_result("error"))]
+        )
+        assert section.startswith("\n\n**Checks run in the sandbox (3 checks):**\n")
+        assert "- 🔴 bug confirmed (test failed): `t`: `boom '@admin' second line`" in section
+        assert "- ⚪ not confirmed (test passed)" in section
+        assert "- ⚠️ no verdict (error): `[pytest exit code 2]`" in section
