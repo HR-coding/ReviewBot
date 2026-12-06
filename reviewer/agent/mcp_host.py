@@ -25,7 +25,7 @@ from typing import Any
 from google.genai import types
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, TextContent, Tool
 
 from reviewer.agent.nodes import MAX_DIFF_CHARS, MAX_OUTPUT_TOKENS, SYSTEM_PROMPT, generate, response_text, wrap_diff
 from reviewer.config import PROJECT_ROOT
@@ -119,13 +119,20 @@ class ReviewServer:
 
     def __init__(self, client: Client) -> None:
         self._client = client
+        self._tools: dict[str, Tool] | None = None  # listed once per connection
 
     async def get_pr_diff(self, repo: str, number: int) -> str:
         result = await self._host_call("get_pr_diff", {"repo": repo, "pr_number": number})
         return _text(result)
 
     async def post_review_comment(self, repo: str, number: int, body: str) -> str:
-        """Post (or replace) the bot's review comment. Returns its URL."""
+        """Post (or replace) the bot's review comment. Returns its URL.
+
+        A body over the limit the server publishes (maxLength in the tool's
+        schema) is cut with a note, instead of failing the post on every retry.
+        The limit is read from the server, so it is defined in one place.
+        """
+        body = _fit(body, await self._comment_limit())
         result = await self._host_call("post_review_comment", {"repo": repo, "pr_number": number, "body": body})
         url = (result.structured_content or {}).get("url")
         if not isinstance(url, str):
@@ -134,7 +141,7 @@ class ReviewServer:
 
     async def model_tools(self, pinned: PinnedArguments) -> list[ModelTool]:
         """The allowlisted tools, with the pinned arguments taken out of their schemas."""
-        listed = {tool.name: tool for tool in (await self._client.list_tools()).tools}
+        listed = await self._listed_tools()
         missing = [name for name in MODEL_TOOLS if name not in listed]
         if missing:
             raise ServerToolError(f"the MCP server has no {', '.join(missing)} tool")
@@ -157,6 +164,17 @@ class ReviewServer:
         """Call `tool` with the model's arguments: unknown ones dropped, pinned ones added last."""
         arguments = {key: value for key, value in model_arguments.items() if key in tool.model_arguments}
         return await self._client.call_tool(tool.name, arguments | tool.pinned)
+
+    async def _listed_tools(self) -> dict[str, Tool]:
+        if self._tools is None:
+            self._tools = {tool.name: tool for tool in (await self._client.list_tools()).tools}
+        return self._tools
+
+    async def _comment_limit(self) -> int | None:
+        tool = (await self._listed_tools()).get("post_review_comment")
+        body = (tool.input_schema.get("properties", {}).get("body", {})) if tool else {}
+        limit = body.get("maxLength")
+        return limit if isinstance(limit, int) else None
 
     async def _host_call(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
         result = await self._client.call_tool(name, arguments)
@@ -291,6 +309,13 @@ def checks_section(checks: list[CheckRecord]) -> str:
             lines.append(f"- ⚠️ no verdict ({result.status}): `{_one_line(reason)}`")
     noun = "check" if len(checks) == 1 else "checks"
     return f"\n\n**Checks run in the sandbox ({len(checks)} {noun}):**\n" + "\n".join(lines)
+
+
+def _fit(body: str, limit: int | None) -> str:
+    if limit is None or len(body) <= limit:
+        return body
+    note = "\n\n_…the review was cut here: it is longer than a GitHub comment can be._"
+    return body[: limit - len(note)] + note
 
 
 def _function_response(call: types.FunctionCall, response: dict[str, Any]) -> types.Part:
