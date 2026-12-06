@@ -6,6 +6,7 @@ in memory, with a fake GitHub transport and a fake sandbox.
 """
 
 import base64
+import json
 from pathlib import Path
 from typing import Any
 
@@ -282,6 +283,13 @@ class TestHostCalls:
         url = await server.post_review_comment("owner/name", 7, "### Review")
         assert url.endswith("#issuecomment-1")
         assert github.requests[-1].method == "POST"
+
+    async def test_review_too_long_for_github_is_cut_with_a_note(self, server, github):
+        await server.post_review_comment("owner/name", 7, "x" * 70_000)
+        posted = github.requests[-1].read().decode()
+        body = json.loads(posted)["body"]
+        assert len(body) <= 65_000 + len("<!-- pr-reviewer -->\n")  # the limit the server publishes, plus the marker
+        assert body.endswith("_…the review was cut here: it is longer than a GitHub comment can be._")
 
     async def test_failed_host_call_raises(self, server):
         with pytest.raises(ServerToolError, match="get_pr_diff failed: .*could not fetch the diff of owner/name#8"):
