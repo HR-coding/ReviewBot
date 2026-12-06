@@ -8,13 +8,16 @@ os.environ["GITHUB_TOKEN"] = "test-token"
 os.environ["GEMINI_API_KEY"] = "test-gemini-key"
 os.environ["GEMINI_MODEL"] = "test-model"
 
+import contextlib  # noqa: E402
 import hashlib  # noqa: E402
 import hmac  # noqa: E402
+from collections.abc import AsyncGenerator  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+from reviewer.agent.mcp_host import CheckRecord, PinnedArguments, ReviewOutcome  # noqa: E402
 from reviewer.ingest import webhook  # noqa: E402
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -128,76 +131,73 @@ def queued(monkeypatch) -> list:
     return calls
 
 
-class FakeGitHubClient:
-    """Stand-in for `GitHubClient` in the webhook tests.
+class FakeReviewServer:
+    """Stand-in for the MCP connection (`ReviewServer`) in the webhook tests.
 
-    `comments_upserted` records every `upsert_comment` call (repo, number, body).
-    How an upsert becomes PATCH vs POST is tested in test_github.py;
-    here we only check that the task calls it with the right arguments.
-    It has no `post_comment` on purpose: if the task went back to plain POSTs,
-    the call would fail and the tests would catch it.
+    `comments_posted` records every `post_review_comment` call (repo, number, body).
+    How a post becomes PATCH vs POST is tested in test_github.py; here we only
+    check that the task calls it with the right arguments.
     """
 
     def __init__(self) -> None:
-        # A real git diff (3 files, +3 / -2), because the task now parses it.
+        # A real git diff (3 files, +3 / -2), because the task parses it.
         self.diff_to_return = (FIXTURES_DIR / "diffs" / "16_multi_file.diff").read_bytes().decode("utf-8")
         self.error_to_raise: Exception | None = None
-        self.comments_upserted: list[tuple[str, int, str]] = []
-
-    def __call__(self, token: str, **kwargs) -> "FakeGitHubClient":
-        # Allows FakeGitHubClient instance to act as the GitHubClient(...) constructor
-        return self
-
-    async def __aenter__(self) -> "FakeGitHubClient":
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        pass
+        self.comments_posted: list[tuple[str, int, str]] = []
 
     async def get_pr_diff(self, repo: str, number: int) -> str:
         if self.error_to_raise is not None:
             raise self.error_to_raise
         return self.diff_to_return
 
-    async def upsert_comment(self, repo: str, number: int, body: str) -> str:
-        self.comments_upserted.append((repo, number, body))
+    async def post_review_comment(self, repo: str, number: int, body: str) -> str:
+        self.comments_posted.append((repo, number, body))
         return f"https://github.com/{repo}/pull/{number}#issuecomment-1"
 
 
 @pytest.fixture
-def fake_github(monkeypatch) -> FakeGitHubClient:
-    fake = FakeGitHubClient()
-    monkeypatch.setattr(webhook, "GitHubClient", fake)
+def fake_server(monkeypatch) -> FakeReviewServer:
+    """Replace `webhook.open_review_server`, so no test starts the MCP server or reaches GitHub."""
+    fake = FakeReviewServer()
+
+    @contextlib.asynccontextmanager
+    async def open_fake() -> AsyncGenerator[FakeReviewServer, None]:
+        yield fake
+
+    monkeypatch.setattr(webhook, "open_review_server", open_fake)
     return fake
 
 
 class FakeReview:
-    """Stand-in for `review_diff`: records each diff it gets, returns a canned review.
+    """Stand-in for `review_with_tools`: records each diff and its pinned values, returns a canned review.
 
     Set `error_to_raise` to make it fail like the real one would (e.g. a
-    `ReviewError` for a Gemini rate limit).
+    `ReviewError` for a Gemini rate limit), and `checks_to_return` for checks
+    the "model" ran.
     """
 
     def __init__(self) -> None:
         self.review_to_return = "FAKE REVIEW"
+        self.checks_to_return: list[CheckRecord] = []
         self.error_to_raise: Exception | None = None
         self.diffs_reviewed: list[str] = []
+        self.pinned: list[PinnedArguments] = []
 
-    async def __call__(self, diff: str) -> str:
-        # async, because the task does `await review_diff(diff=...)`
+    async def __call__(self, diff: str, *, pinned: PinnedArguments, server: object) -> ReviewOutcome:
         self.diffs_reviewed.append(diff)
+        self.pinned.append(pinned)
         if self.error_to_raise is not None:
             raise self.error_to_raise
-        return self.review_to_return
+        return ReviewOutcome(self.review_to_return, list(self.checks_to_return))
 
 
 @pytest.fixture
 def fake_review(monkeypatch) -> FakeReview:
-    """Replace `webhook.review_diff` with a FakeReview, so no test calls Gemini.
+    """Replace `webhook.review_with_tools` with a FakeReview, so no test calls Gemini.
 
     Patched on `webhook` because that's where the task looks the name up
-    (`from reviewer.agent.nodes import review_diff` copied it there).
+    (the `from ... import` copied it there).
     """
     fake = FakeReview()
-    monkeypatch.setattr(webhook, "review_diff", fake)
+    monkeypatch.setattr(webhook, "review_with_tools", fake)
     return fake

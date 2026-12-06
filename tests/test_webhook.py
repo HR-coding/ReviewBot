@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 from reviewer.ingest import webhook
 from reviewer.agent.nodes import ReviewError
-from reviewer.github import GitHubAPIError
+from reviewer.agent.mcp_host import ServerToolError
 
 DIFFS_DIR = Path(__file__).parent / "fixtures" / "diffs"
 
@@ -241,16 +241,16 @@ class TestDeduplication:
       per delivery, not per PR).
     - A delivery whose task FAILED is un-marked, so a redelivery is retried.
 
-    Uses the REAL `process_pull_request` (not `queued`) with `fake_github` in
-    place of `GitHubClient` and `fake_review` in place of `review_diff`, so no
-    request reaches GitHub or Gemini. Dedupe happens after
+    Uses the REAL `process_pull_request` (not `queued`) with `fake_server` in
+    place of the MCP connection and `fake_review` in place of `review_with_tools`,
+    so no request reaches GitHub or Gemini. Dedupe happens after
     the response is sent, so the endpoint answers "queued" both times; only the
     logs and the fake's recorded comments show the difference. The asserts count
     lines only the task produces (`"[id] Reviewing"`), because the endpoint's own
     "Queued" line also contains the delivery ID.
     """
 
-    def test_duplicate_delivery_is_ignored(self, post_webhook, opened, caplog, fake_github, fake_review):
+    def test_duplicate_delivery_is_ignored(self, post_webhook, opened, caplog, fake_server, fake_review):
         caplog.set_level(logging.INFO, logger="reviewer.ingest.webhook")
         delivery = "delivery-17"
 
@@ -267,9 +267,9 @@ class TestDeduplication:
         assert count_logs(caplog, f"[{delivery}] Reviewing") == 1
         assert count_logs(caplog, f"[{delivery}] Duplicate delivery ignored") == 1
         # The side effect that matters: exactly one comment on the PR.
-        assert len(fake_github.comments_upserted) == 1
+        assert len(fake_server.comments_posted) == 1
 
-    def test_distinct_deliveries_both_process(self, post_webhook, opened, caplog, fake_github, fake_review):
+    def test_distinct_deliveries_both_process(self, post_webhook, opened, caplog, fake_server, fake_review):
         caplog.set_level(logging.INFO, logger="reviewer.ingest.webhook")
         delivery_1 = "delivery-dup-a"
         delivery_2 = "delivery-dup-b"  # a different delivery id, so it is not caught as a redelivery
@@ -281,15 +281,15 @@ class TestDeduplication:
         assert count_logs(caplog, f"[{delivery_1}] Reviewing") == 1
         assert count_logs(caplog, f"[{delivery_2}] Reviewing") == 1
         assert count_logs(caplog, "Duplicate delivery ignored") == 0
-        # Two upserts. On GitHub that's still ONE comment, updated twice: the
-        # client finds its own comment and PATCHes it (TestUpsertComment in test_github.py).
-        assert len(fake_github.comments_upserted) == 2
+        # Two posts. On GitHub that's still ONE comment, updated twice: the
+        # server upserts, finding its own comment and PATCHing it (TestUpsertComment in test_github.py).
+        assert len(fake_server.comments_posted) == 2
 
-    def test_failed_delivery_is_retried(self, post_webhook, opened, caplog, fake_github, fake_review):
-        # GitHub's API fails → the task must un-mark the delivery ID, so when
+    def test_failed_delivery_is_retried(self, post_webhook, opened, caplog, fake_server, fake_review):
+        # GitHub's API fails (reported by the MCP server) → the task must un-mark the delivery ID, so when
         # GitHub (or you, via "Redeliver") sends the same delivery again, it runs again.
         caplog.set_level(logging.INFO, logger="reviewer.ingest.webhook")
-        fake_github.error_to_raise = GitHubAPIError("server error", 500)
+        fake_server.error_to_raise = ServerToolError("get_pr_diff failed: GitHub API Error (500) : server error")
         delivery = "delivery-19"
 
         post_webhook("pull_request", opened, delivery=delivery)
@@ -298,62 +298,62 @@ class TestDeduplication:
         # Both attempts got past the dedupe check: the ID was discarded after attempt 1.
         assert count_logs(caplog, f"[{delivery}] Reviewing") == 2
         assert count_logs(caplog, f"[{delivery}] Duplicate delivery ignored") == 0
-        assert count_logs(caplog, f"[{delivery}] GitHub API failed (status=500)") == 2
-        assert fake_github.comments_upserted == []  # the diff fetch failed, so nothing posted
+        assert count_logs(caplog, f"[{delivery}] MCP server call failed: get_pr_diff failed") == 2
+        assert fake_server.comments_posted == []  # the diff fetch failed, so nothing posted
         assert delivery not in webhook.PROCESSED_DELIVERIES
 
 
 class TestPostedComment:
     """What the task does with the diff and the review.
 
-    The fetched diff goes to `review_diff` unchanged, and the LLM's review is
+    The fetched diff goes to `review_with_tools` unchanged, and the LLM's review is
     what gets posted, on the right PR, with the short sha of the reviewed commit.
     If the review fails, nothing is posted and the delivery stays retryable.
-    Uses `fake_github` + `fake_review`, so it's fully offline.
+    Uses `fake_server` + `fake_review`, so it's fully offline.
     """
 
-    def test_posts_review_on_the_pr(self, post_webhook, opened, fake_github, fake_review):
+    def test_posts_review_on_the_pr(self, post_webhook, opened, fake_server, fake_review):
         payload = json.loads(opened)
 
         post_webhook("pull_request", opened, delivery="delivery-20")
 
         # The diff fetched from GitHub is exactly what the LLM reviewed.
-        assert fake_review.diffs_reviewed == [fake_github.diff_to_return]
+        assert fake_review.diffs_reviewed == [fake_server.diff_to_return]
         # The LLM's output is what was posted, on this PR, labelled with the commit.
-        assert len(fake_github.comments_upserted) == 1
-        repo, number, body = fake_github.comments_upserted[0]
+        assert len(fake_server.comments_posted) == 1
+        repo, number, body = fake_server.comments_posted[0]
         assert repo == payload["repository"]["full_name"]
         assert number == payload["number"]
         assert fake_review.review_to_return in body
         assert payload["pull_request"]["head"]["sha"][:7] in body
 
-    def test_comment_header_shows_the_parsed_size(self, post_webhook, opened, fake_github, fake_review):
+    def test_comment_header_shows_the_parsed_size(self, post_webhook, opened, fake_server, fake_review):
         # The default fake diff is 16_multi_file (3 files, +3 / -2, matching git --numstat).
         post_webhook("pull_request", opened, delivery="delivery-22")
 
-        (_, _, body), = fake_github.comments_upserted
+        (_, _, body), = fake_server.comments_posted
         assert "_3 files changed, +3 / −2_" in body
 
-    def test_unparseable_diff_posts_an_error_and_is_not_retried(self, post_webhook, opened, caplog, fake_github, fake_review):
+    def test_unparseable_diff_posts_an_error_and_is_not_retried(self, post_webhook, opened, caplog, fake_server, fake_review):
         # A malformed diff never reaches the LLM. The PR gets an explicit
         # comment, and the delivery stays claimed because a retry would fail the same way.
         caplog.set_level(logging.INFO, logger="reviewer.ingest.webhook")
-        fake_github.diff_to_return = "diff --git a/a.py b/a.py\n@@ -1,2 +1,2 @@\n-only one line\n"
+        fake_server.diff_to_return = "diff --git a/a.py b/a.py\n@@ -1,2 +1,2 @@\n-only one line\n"
         delivery = "delivery-23"
 
         post_webhook("pull_request", opened, delivery=delivery)
         post_webhook("pull_request", opened, delivery=delivery)  # the redelivery
 
         assert fake_review.diffs_reviewed == []
-        (_, _, body), = fake_github.comments_upserted
+        (_, _, body), = fake_server.comments_posted
         assert "Not reviewed: the diff could not be parsed" in body
         assert count_logs(caplog, f"[{delivery}] Could not parse the diff") == 1
         assert count_logs(caplog, f"[{delivery}] Duplicate delivery ignored") == 1
         assert delivery in webhook.PROCESSED_DELIVERIES
 
-    def test_no_text_changes_skips_the_llm(self, post_webhook, opened, fake_github, fake_review):
+    def test_no_text_changes_skips_the_llm(self, post_webhook, opened, fake_server, fake_review):
         # A pure rename has no hunks, so there is nothing to send to Gemini.
-        fake_github.diff_to_return = (
+        fake_server.diff_to_return = (
             "diff --git a/old.txt b/new.txt\n"
             "similarity index 100%\n"
             "rename from old.txt\n"
@@ -363,15 +363,15 @@ class TestPostedComment:
         post_webhook("pull_request", opened, delivery="delivery-24")
 
         assert fake_review.diffs_reviewed == []
-        (_, _, body), = fake_github.comments_upserted
+        (_, _, body), = fake_server.comments_posted
         assert "Nothing to review: this PR has no reviewable text changes" in body
         assert "_1 file changed, +0 / −0_" in body
         assert "Not reviewed" not in body  # a rename is kept, just has no lines
 
-    def test_skipped_files_are_listed_and_never_sent_to_the_llm(self, post_webhook, opened, fake_github, fake_review):
+    def test_skipped_files_are_listed_and_never_sent_to_the_llm(self, post_webhook, opened, fake_server, fake_review):
         # A lockfile next to real code. Only the code reaches Gemini; the
         # lockfile is named in the comment, so nothing is skipped silently.
-        code = fake_github.diff_to_return  # 16_multi_file: 3 reviewable files
+        code = fake_server.diff_to_return  # 16_multi_file: 3 reviewable files
         lockfile = (
             "diff --git a/uv.lock b/uv.lock\n"
             "index 1111111..2222222 100644\n"
@@ -381,26 +381,26 @@ class TestPostedComment:
             "-version = 1\n"
             "+version = 2\n"
         )
-        fake_github.diff_to_return = code + lockfile
+        fake_server.diff_to_return = code + lockfile
 
         post_webhook("pull_request", opened, delivery="delivery-25")
 
         assert fake_review.diffs_reviewed == [code]
-        (_, _, body), = fake_github.comments_upserted
+        (_, _, body), = fake_server.comments_posted
         assert "_4 files changed, +4 / −3_" in body  # the header still counts the whole PR
         assert "**Not reviewed (1 file):**\n- `uv.lock` (lockfile)" in body
 
-    def test_only_skipped_files_skips_the_llm(self, post_webhook, opened, fake_github, fake_review):
-        fake_github.diff_to_return = (DIFFS_DIR / "06_binary.diff").read_bytes().decode("utf-8")
+    def test_only_skipped_files_skips_the_llm(self, post_webhook, opened, fake_server, fake_review):
+        fake_server.diff_to_return = (DIFFS_DIR / "06_binary.diff").read_bytes().decode("utf-8")
 
         post_webhook("pull_request", opened, delivery="delivery-26")
 
         assert fake_review.diffs_reviewed == []
-        (_, _, body), = fake_github.comments_upserted
+        (_, _, body), = fake_server.comments_posted
         assert "Nothing to review" in body
         assert "- `img.png` (binary)" in body
 
-    def test_failed_review_posts_nothing_and_is_retried(self, post_webhook, opened, caplog, fake_github, fake_review):
+    def test_failed_review_posts_nothing_and_is_retried(self, post_webhook, opened, caplog, fake_server, fake_review):
         # E.g. Gemini's free tier returns 429 → no comment, and Redeliver retries.
         caplog.set_level(logging.INFO, logger="reviewer.ingest.webhook")
         fake_review.error_to_raise = ReviewError("rate limited", status_code=429)
@@ -412,5 +412,5 @@ class TestPostedComment:
         assert count_logs(caplog, f"[{delivery}] Reviewing") == 2
         assert count_logs(caplog, f"[{delivery}] Duplicate delivery ignored") == 0
         assert count_logs(caplog, "status=429") == 2
-        assert fake_github.comments_upserted == []
+        assert fake_server.comments_posted == []
         assert delivery not in webhook.PROCESSED_DELIVERIES

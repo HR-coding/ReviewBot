@@ -1,8 +1,15 @@
 from reviewer.ingest.signature import verify_github_signature
-from reviewer.github import GitHubClient, GitHubAPIError
 from reviewer.config import settings
 from reviewer.ingest.events import PREvent
-from reviewer.agent.nodes import review_diff, ReviewError
+from reviewer.agent.mcp_host import (
+    PinnedArguments,
+    ReviewOutcome,
+    ServerToolError,
+    checks_section,
+    open_review_server,
+    review_with_tools,
+)
+from reviewer.agent.nodes import ReviewError
 from reviewer.ingest.deduplication import DeliveryStore
 from reviewer.diff.parser import DiffParseError, FileDiff, parse_diff
 from reviewer.diff.filters import SkippedFile, filter_files
@@ -52,11 +59,12 @@ async def process_pull_request(delivery_id: str, repo: str, pr_number: int, head
     '''Background task: review one PR at one commit.
 
     It receives only the three values the review needs, already validated by the
-    endpoint, never the raw payload dict.
+    endpoint, never the raw payload dict. Everything that touches GitHub or the
+    sandbox goes through the MCP server; this task only decides what to do.
 
     Args:
         delivery_id (str): X-GitHub-Delivery GUID, used for dedupe and log correlation.
-        repo (str): "owner/name", e.g. "HR-coding/pr-reviewer-sandbox".
+        repo (str): "owner/name", e.g. "octo-org/sample-repo".
         pr_number (int): The PR number.
         head_sha (str): The commit the PR points at right now (the one being reviewed).
 
@@ -71,9 +79,8 @@ async def process_pull_request(delivery_id: str, repo: str, pr_number: int, head
     # instead of being dropped as a duplicate.
     try:
         logger.info("[%s] Reviewing %s#%s at %s", delivery_id, repo, pr_number, head_sha[:7])
-        token = settings.github_token.get_secret_value()
-        async with GitHubClient(token=token) as gh:
-            diff = await gh.get_pr_diff(repo=repo, number=pr_number)
+        async with open_review_server() as server:
+            diff = await server.get_pr_diff(repo, pr_number)
 
             try:
                 files = parse_diff(diff)
@@ -83,7 +90,7 @@ async def process_pull_request(delivery_id: str, repo: str, pr_number: int, head
                 # gets an explicit comment instead of silence or a half review.
                 logger.error("[%s] Could not parse the diff of %s#%s: %s", delivery_id, repo, pr_number, exc)
                 body = f"### 🤖 Review of {head_sha[:7]}\n\n⚠️ Not reviewed: the diff could not be parsed ({exc})."
-                comment_url = await gh.upsert_comment(repo=repo, number=pr_number, body=body)
+                comment_url = await server.post_review_comment(repo, pr_number, body)
                 logger.info("[%s] Posted parse-error comment on %s#%s: %s", delivery_id, repo, pr_number, comment_url)
                 return
 
@@ -95,15 +102,20 @@ async def process_pull_request(delivery_id: str, repo: str, pr_number: int, head
             if any(file.hunks for file in kept):
                 # Each FileDiff's `raw` is its exact slice of the diff, so this is
                 # a valid diff of only the kept files (the whole diff if none were skipped).
-                review = await review_diff(diff="".join(file.raw for file in kept))
+                # The model may read files and run checks, always on this repo and commit.
+                pinned = PinnedArguments(repo=repo, pr_number=pr_number, head_sha=head_sha)
+                outcome = await review_with_tools("".join(file.raw for file in kept), pinned=pinned, server=server)
             else:
                 # Nothing left with text lines: only skipped files, renames or mode changes.
-                review = "Nothing to review: this PR has no reviewable text changes."
+                outcome = ReviewOutcome("Nothing to review: this PR has no reviewable text changes.")
 
-            # Upsert, not post: one review comment per PR, updated on every push,
-            # and safe to repeat if an earlier POST timed out after succeeding.
-            body = f"{_comment_header(head_sha, files)}\n\n{review}{_skipped_section(skipped)}"
-            comment_url = await gh.upsert_comment(repo=repo, number=pr_number, body=body)
+            # One review comment per PR, replaced on every push (the server upserts).
+            # The checks section is written by host code from the real results.
+            body = (
+                f"{_comment_header(head_sha, files)}\n\n{outcome.text}"
+                f"{checks_section(outcome.checks)}{_skipped_section(skipped)}"
+            )
+            comment_url = await server.post_review_comment(repo, pr_number, body)
         logger.info("[%s] Posted comment on %s#%s: %s", delivery_id, repo, pr_number, comment_url)
 
     except ReviewError as exc:
@@ -111,10 +123,11 @@ async def process_pull_request(delivery_id: str, repo: str, pr_number: int, head
         PROCESSED_DELIVERIES.release(delivery_id=delivery_id)
         logger.error("[%s] LLM review failed (status=%s): %s", delivery_id, exc.status_code, exc.message)
 
-    except GitHubAPIError as exc:
-        # Expected failure (bad token, 404, GitHub down): one clear line, no traceback.
+    except ServerToolError as exc:
+        # Expected failure (bad token, 404, GitHub down, reported by the MCP
+        # server): one clear line, no traceback.
         PROCESSED_DELIVERIES.release(delivery_id=delivery_id)
-        logger.error("[%s] GitHub API failed (status=%s): %s", delivery_id, exc.status_code, exc.message)
+        logger.error("[%s] MCP server call failed: %s", delivery_id, exc)
 
     except Exception:
         # Unexpected failure = a bug in our code: log the full traceback.
