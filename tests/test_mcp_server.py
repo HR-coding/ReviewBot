@@ -17,6 +17,7 @@ from reviewer.github import GitHubClient
 from reviewer.mcp_server.context import AppContext
 from reviewer.mcp_server.github_tools import MAX_FILE_BYTES
 from reviewer.mcp_server.server import create_server
+from reviewer.mcp_server.workspaces import WorkspaceCache, WorkspaceUnavailableError
 from reviewer.sandbox.data_models import SandboxError
 from reviewer.sandbox.work_dir import LOCK_FILE
 
@@ -238,6 +239,25 @@ class TestLifespan:
             assert app.work_dir.parent == base and app.work_dir.is_dir()
             assert (app.work_dir.stat().st_mode & 0o777) == 0o700
         assert not app.work_dir.exists()
+
+    async def test_workspace_cache_lives_in_the_server_directory(self, requests, base):
+        server = make_server(lambda _request: httpx.Response(200, text=DIFF), requests, base)
+        seen: dict[str, AppContext] = {}
+
+        @server.tool()
+        async def peek(ctx: Context[AppContext]) -> str:
+            seen["app"] = ctx.request_context.lifespan_context
+            return "ok"
+
+        async with Client(server, raise_exceptions=True) as client:
+            await client.call_tool("peek", {})
+            app = seen["app"]
+            assert isinstance(app.workspaces, WorkspaceCache)
+            assert (app.work_dir / "workspaces").is_dir()
+
+        with pytest.raises(WorkspaceUnavailableError, match="closed"):  # closed at shutdown
+            async with app.workspaces.lease("owner/name", "a" * 40):
+                pass
 
     async def test_unsafe_base_stops_the_server(self, requests, base):
         base.mkdir()
