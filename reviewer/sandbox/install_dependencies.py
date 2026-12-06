@@ -48,6 +48,10 @@ class UnsafeRequirementsError(SandboxError):
     """requirements.txt contains something other than plain PyPI requirements."""
 
 
+class DependenciesTooLargeError(SandboxError):
+    """The installed dependencies are bigger than Limits.max_deps_bytes."""
+
+
 async def install_deps(src: Path, deps: Path, *, limits: Limits = DEFAULT_LIMITS, image: str = SANDBOX_IMAGE) -> list[str]:
     """Install the requirements in `src/requirements.txt` into the empty directory `deps`.
 
@@ -66,7 +70,7 @@ async def install_deps(src: Path, deps: Path, *, limits: Limits = DEFAULT_LIMITS
 
     size = await asyncio.to_thread(_tree_size, deps)
     if size > limits.max_deps_bytes:
-        raise SandboxError(f"dependencies take {size} bytes, over the {limits.max_deps_bytes}-byte cap")
+        raise DependenciesTooLargeError(f"dependencies take {size} bytes, over the {limits.max_deps_bytes}-byte cap")
     logger.info("Installed %d requirements (%d bytes) into %s", len(requirements), size, deps)
     return requirements
 
