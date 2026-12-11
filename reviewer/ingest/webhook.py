@@ -9,7 +9,7 @@ from reviewer.agent.mcp_host import (
     open_review_server,
     review_with_tools,
 )
-from reviewer.agent.nodes import ReviewError
+from reviewer.agent.nodes import MAX_DIFF_CHARS, ReviewError
 from reviewer.ingest.deduplication import DeliveryStore
 from reviewer.diff.parser import DiffParseError, FileDiff, parse_diff
 from reviewer.diff.filters import SkippedFile, filter_files
@@ -104,7 +104,10 @@ async def process_pull_request(delivery_id: str, repo: str, pr_number: int, head
                 # a valid diff of only the kept files (the whole diff if none were skipped).
                 # The model may read files and run checks, always on this repo and commit.
                 pinned = PinnedArguments(repo=repo, pr_number=pr_number, head_sha=head_sha)
-                outcome = await review_with_tools("".join(file.raw for file in kept), pinned=pinned, server=server)
+                reviewed = "".join(file.raw for file in kept)
+                # The repo's own docs that relate to the change (never fails: no docs instead).
+                docs = await server.find_repo_docs(repo, reviewed) if len(reviewed) <= MAX_DIFF_CHARS else []
+                outcome = await review_with_tools(reviewed, pinned=pinned, server=server, docs=docs)
             else:
                 # Nothing left with text lines: only skipped files, renames or mode changes.
                 outcome = ReviewOutcome("Nothing to review: this PR has no reviewable text changes.")
