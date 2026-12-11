@@ -1,0 +1,166 @@
+"""Tests for finding the repo docs relevant to a pull request."""
+
+from collections.abc import AsyncGenerator
+
+import pytest
+from qdrant_client import AsyncQdrantClient
+
+from reviewer.diff.parser import FileDiff, parse_diff
+from reviewer.rag.chunker import chunk_markdown
+from reviewer.rag.index import DocHit, DocIndex
+from reviewer.rag.retrieve import RetrievalLimits, file_query, find_docs, select, symbols
+from tests.rag_helpers import KeywordEmbedder
+
+REPO = "octo-org/sample-repo"
+OTHER_REPO = "octo-org/other-repo"
+SHA = "1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e"
+
+
+def file_diff(path: str, added: list[str], *, removed: tuple[str, ...] = (), context: str = "x = 1", section: str = "") -> FileDiff:
+    """One file with one hunk: a context line, then the removed lines, then the added lines."""
+    old_count = 1 + len(removed)
+    new_count = 1 + len(added)
+    header = f"@@ -1,{old_count} +1,{new_count} @@" + (f" {section}" if section else "")
+    body = f" {context}\n" + "".join(f"-{line}\n" for line in removed) + "".join(f"+{line}\n" for line in added)
+    (file,) = parse_diff(f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{header}\n{body}")
+    return file
+
+
+class TestSymbols:
+    def test_hunk_header_context_is_a_symbol(self) -> None:
+        file = file_diff("stats.py", ["    total = 0"], section="def moving_average(values, window):")
+        assert symbols(file) == ["moving_average"]
+
+    @pytest.mark.parametrize(
+        ("line", "name"),
+        [
+            ("def mean(xs):", "mean"),
+            ("    async def fetch(self):", "fetch"),
+            ("class Store:", "Store"),
+            ("export default async function handler(req) {", "handler"),
+            ("function* walk(tree) {", "walk"),
+            ("func (s *Server) Serve(addr string) error {", "Serve"),
+            ("func main() {", "main"),
+            ("from app.db import connect", "app.db"),
+            ("import sqlite3", "sqlite3"),
+            ("import java.util.List;", "java.util.List"),
+        ],
+    )
+    def test_names_from_added_definitions_and_imports(self, line: str, name: str) -> None:
+        assert symbols(file_diff("f", [line])) == [name]
+
+    def test_removed_and_context_lines_are_ignored(self) -> None:
+        file = file_diff("a.py", ["x = 2"], removed=("def old():",), context="def unchanged():")
+        assert symbols(file) == []
+
+    def test_first_seen_order_without_repeats(self) -> None:
+        file = file_diff("a.py", ["import os", "def b():", "import os", "def a():"], section="def b():")
+        assert symbols(file) == ["b", "os", "a"]
+
+
+class TestFileQuery:
+    def test_path_then_symbols_then_added_lines(self) -> None:
+        file = file_diff("app/db.py", ["def get(conn):", "", "    return conn.execute(q)"], removed=("old = 1",))
+        assert file_query(file) == "app/db.py\nSymbols: get\ndef get(conn):\n    return conn.execute(q)"
+
+    def test_no_symbols_line_when_there_are_none(self) -> None:
+        assert file_query(file_diff("a.txt", ["hello"])) == "a.txt\nhello"
+
+    def test_a_file_with_nothing_added_has_no_query(self) -> None:
+        assert file_query(file_diff("a.py", [], removed=("x = 1",))) is None
+        assert file_query(file_diff("a.py", ["   "])) is None
+
+    def test_long_changes_are_cut_at_a_line_boundary(self) -> None:
+        lines = [f"line_{i} = {i}" for i in range(200)]
+        query = file_query(file_diff("a.py", lines), max_chars=100)
+        assert query is not None
+        assert len(query) <= 100
+        assert query.split("\n")[-1] in lines  # the last line is whole
+        assert query.startswith("a.py\nline_0 = 0\n")
+
+    def test_an_overlong_path_is_cut_too(self) -> None:
+        query = file_query(file_diff("d/" * 100 + "a.py", ["x = 1"]), max_chars=50)
+        assert query is not None
+        assert len(query) == 50
+
+
+def hit(id: str, score: float, text: str = "t", path: str = "a.md", start_line: int = 1) -> DocHit:
+    return DocHit(id=id, score=score, path=path, heading_path=path, text=text, start_line=start_line, end_line=start_line)
+
+
+class TestSelect:
+    def test_each_chunk_once_at_its_best_score_best_first(self) -> None:
+        # "b" scores higher in the second query, "a" in the first: order must not matter.
+        results = [[hit("a", 0.7), hit("b", 0.65)], [hit("b", 0.9), hit("a", 0.62), hit("c", 0.61)]]
+        chosen = select(results, max_results=5, max_chars=1000)
+        assert [(h.id, h.score) for h in chosen] == [("b", 0.9), ("a", 0.7), ("c", 0.61)]
+
+    def test_count_limit(self) -> None:
+        results = [[hit(str(i), 0.9 - i / 100) for i in range(10)]]
+        assert [h.id for h in select(results, max_results=3, max_chars=1000)] == ["0", "1", "2"]
+
+    def test_character_budget_skips_a_chunk_that_does_not_fit_and_keeps_going(self) -> None:
+        results = [[hit("big", 0.9, "x" * 80), hit("huge", 0.8, "x" * 50), hit("small", 0.7, "x" * 20)]]
+        assert [h.id for h in select(results, max_results=5, max_chars=100)] == ["big", "small"]
+
+    def test_nothing_in_nothing_out(self) -> None:
+        assert select([], max_results=5, max_chars=100) == []
+        assert select([[], []], max_results=5, max_chars=100) == []
+
+
+DOCS = {
+    "docs/security.md": "# Security\n\n## SQL\n\nNever build an SQL query with f-strings; execute with parameters.\n",
+    "docs/logging.md": "# Logging\n\n## Levels\n\nUse logger.error with exc_info; log failures once.\n",
+    "CONTRIBUTING.md": "# Contributing\n\n## Tests\n\nEvery change needs a pytest test with an assert.\n",
+}
+
+
+@pytest.fixture
+async def index() -> AsyncGenerator[DocIndex, None]:
+    client = AsyncQdrantClient(":memory:")
+    doc_index = DocIndex(client, KeywordEmbedder())
+    await doc_index.ensure_collection()
+    chunks = [c for path, text in DOCS.items() for c in chunk_markdown(path, text)]
+    await doc_index.index_repo(REPO, SHA, chunks)
+    yield doc_index
+    await client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.filterwarnings("ignore:Payload indexes have no effect")
+class TestFindDocs:
+    async def test_an_sql_change_finds_only_the_sql_section(self, index: DocIndex) -> None:
+        files = [file_diff("app/db.py", ['cur.execute(f"SELECT * FROM t WHERE id = {i}")'])]
+        found = await find_docs(index, REPO, files)
+        assert [h.heading_path for h in found] == ["docs/security.md > Security > SQL"]
+        assert found[0].text.startswith("## SQL")
+
+    async def test_results_from_several_files_are_merged(self, index: DocIndex) -> None:
+        files = [
+            file_diff("app/db.py", ["cur.execute(sql_query)"]),
+            file_diff("tests/test_db.py", ["def test_db():", "    assert run_pytest()"]),
+        ]
+        found = await find_docs(index, REPO, files)
+        assert {h.heading_path for h in found} == {
+            "docs/security.md > Security > SQL",
+            "CONTRIBUTING.md > Contributing > Tests",
+        }
+
+    async def test_an_unrelated_change_finds_nothing(self, index: DocIndex) -> None:
+        assert await find_docs(index, REPO, [file_diff("calc.py", ["return a + b"])]) == []
+
+    async def test_another_repos_docs_are_never_returned(self, index: DocIndex) -> None:
+        files = [file_diff("app/db.py", ["cur.execute(sql_query)"])]
+        assert await find_docs(index, OTHER_REPO, files) == []
+
+    async def test_no_added_lines_means_no_search(self, index: DocIndex) -> None:
+        embedder = index._embedder  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(embedder, KeywordEmbedder)
+        assert await find_docs(index, REPO, [file_diff("a.py", [], removed=("sql = 1",))]) == []
+        assert embedder.queries == []
+
+    async def test_limits_are_applied(self, index: DocIndex) -> None:
+        files = [file_diff("a.py", ["execute sql; logger.error; assert in pytest"])]
+        found = await find_docs(index, REPO, files, limits=RetrievalLimits(threshold=0.1, max_results=2))
+        assert len(found) == 2
+        assert found[0].score >= found[1].score

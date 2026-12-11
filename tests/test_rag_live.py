@@ -13,11 +13,13 @@ import pytest
 from qdrant_client import AsyncQdrantClient
 
 from reviewer.config import settings
+from reviewer.diff.parser import parse_diff
 from reviewer.github import GitHubClient
 from reviewer.rag.chunker import chunk_markdown
 from reviewer.rag.embedder import BgeEmbedder
 from reviewer.rag.index import VECTOR_NAME, DocIndex
 from reviewer.rag.refresh import ensure_indexed
+from reviewer.rag.retrieve import find_docs
 from tests.sandbox_helpers import E2E_REPO, e2e_target, real_github_token
 
 
@@ -87,6 +89,25 @@ async def test_sql_code_finds_the_sql_section_first(index: DocIndex, embedder: B
     result = await index._client.query_points(index.collection, query=query, using=VECTOR_NAME, limit=3, with_payload=True)  # pyright: ignore[reportPrivateUsage]
     ranked = [p.payload["heading_path"] for p in result.points if p.payload]
     assert ranked[0] == "docs/security.md > Security > SQL queries"
+
+
+SQL_ONLY_DIFF = """diff --git a/app/db.py b/app/db.py
+--- a/app/db.py
++++ b/app/db.py
+@@ -1,1 +1,5 @@
+ import sqlite3
++def get_scores(conn, name):
++    cur = conn.cursor()
++    cur.execute(f"SELECT score FROM scores WHERE user = '{name}'")
++    return cur.fetchall()
+"""
+
+
+async def test_an_sql_only_diff_retrieves_only_the_sql_section(index: DocIndex) -> None:
+    chunks = [c for path, text in DOCS.items() for c in chunk_markdown(path, text)]
+    await index.index_repo(REPO, SHA, chunks)
+    found = await find_docs(index, REPO, parse_diff(SQL_ONLY_DIFF))
+    assert [h.heading_path for h in found] == ["docs/security.md > Security > SQL queries"]
 
 
 @pytest.mark.skipif(real_github_token() is None or e2e_target() is None, reason="needs GITHUB_TOKEN and E2E_REPO in .env")
