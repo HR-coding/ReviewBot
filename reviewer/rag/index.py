@@ -27,13 +27,19 @@ from dataclasses import dataclass
 from qdrant_client import AsyncQdrantClient, models
 
 from reviewer.github import is_valid_repo, is_valid_sha
+from reviewer.rag import sparse
 from reviewer.rag.chunker import Chunk
 from reviewer.rag.embedder import Embedder
 
 logger = logging.getLogger(__name__)
 
-COLLECTION_PREFIX = "repo_docs"
+# v2: chunks also carry a BM25 sparse vector, so v1 collections can't be reused.
+COLLECTION_PREFIX = "repo_docs_v2"
 VECTOR_NAME = "text"
+SPARSE_VECTOR_NAME = "bm25"
+# Reciprocal rank fusion: score = sum over both rankings of 1 / (RRF_K + rank), ranks from 0.
+# 60 is the constant from the original RRF paper; Qdrant's default is 2.
+RRF_K = 60
 UPSERT_BATCH = 256
 
 KIND_CHUNK = "chunk"
@@ -46,7 +52,7 @@ KEYWORD_FIELDS = ("repo", "kind", "sha")
 
 
 def collection_name(model_name: str, *, prefix: str = COLLECTION_PREFIX) -> str:
-    """`BAAI/bge-small-en-v1.5` → `repo_docs__BAAI-bge-small-en-v1-5`."""
+    """`BAAI/bge-small-en-v1.5` → `repo_docs_v2__BAAI-bge-small-en-v1-5`."""
     return f"{prefix}__{re.sub(r'[^A-Za-z0-9_-]+', '-', model_name)}"
 
 
@@ -97,9 +103,11 @@ class DocIndex:
             info = await self._client.get_collection(self.collection)
             vectors = info.config.params.vectors
             params = vectors.get(VECTOR_NAME) if isinstance(vectors, dict) else None
-            if params is None or params.size != self._embedder.dimension:
+            sparse = info.config.params.sparse_vectors or {}
+            if params is None or params.size != self._embedder.dimension or SPARSE_VECTOR_NAME not in sparse:
                 raise IndexMismatchError(
-                    f"collection {self.collection} has no {self._embedder.dimension}-dimensional {VECTOR_NAME!r} vector"
+                    f"collection {self.collection} needs a {self._embedder.dimension}-dimensional {VECTOR_NAME!r}"
+                    f" vector and a {SPARSE_VECTOR_NAME!r} sparse vector"
                 )
             return
         await self._client.create_collection(
@@ -107,6 +115,8 @@ class DocIndex:
             vectors_config={
                 VECTOR_NAME: models.VectorParams(size=self._embedder.dimension, distance=models.Distance.COSINE)
             },
+            # Qdrant applies the inverse document frequency, per collection, at query time.
+            sparse_vectors_config={SPARSE_VECTOR_NAME: models.SparseVectorParams(modifier=models.Modifier.IDF)},
         )
         for field in KEYWORD_FIELDS:
             await self._client.create_payload_index(self.collection, field, models.PayloadSchemaType.KEYWORD)
@@ -133,10 +143,16 @@ class DocIndex:
         if not is_valid_sha(sha):
             raise ValueError(f"not a full 40-character commit sha: {sha!r}")
 
-        vectors = await asyncio.to_thread(self._embedder.embed_documents, [c.embed_text for c in chunks])
+        texts = [c.embed_text for c in chunks]
+        vectors = await asyncio.to_thread(self._embedder.embed_documents, texts)
+        average = sparse.average_length(texts)
         points = [
-            models.PointStruct(id=chunk_id(repo, chunk), vector={VECTOR_NAME: vector}, payload=_payload(repo, sha, chunk))
-            for chunk, vector in zip(chunks, vectors, strict=True)
+            models.PointStruct(
+                id=chunk_id(repo, chunk),
+                vector={VECTOR_NAME: vector, SPARSE_VECTOR_NAME: sparse.document_vector(text, average_length=average)},
+                payload=_payload(repo, sha, chunk),
+            )
+            for chunk, text, vector in zip(chunks, texts, vectors, strict=True)
         ]
         for start in range(0, len(points), UPSERT_BATCH):
             await self._client.upsert(self.collection, points[start : start + UPSERT_BATCH], wait=True)
@@ -155,15 +171,45 @@ class DocIndex:
         return len(points)
 
 
-    async def search(self, repo: str, queries: Sequence[str], *, limit: int, score_threshold: float) -> list[list[DocHit]]:
-        """For each query, `repo`'s chunks scoring at least `score_threshold`, best first (at most `limit`)."""
+    async def search(
+        self,
+        repo: str,
+        queries: Sequence[str],
+        *,
+        limit: int,
+        score_threshold: float | None,
+        query_prefix: str = "",
+        hybrid: bool = False,
+    ) -> list[list[DocHit]]:
+        """For each query, `repo`'s best chunks (at most `limit`), scoring at least `score_threshold` if given.
+
+        Dense: cosine similarity of `query_prefix + query`. Hybrid: the dense and
+        the keyword (BM25) rankings, `limit` candidates each, fused with RRF; the
+        score is then the fused score (a different scale from cosine). The prefix
+        is for the embedding model only: the keyword side reads the bare query.
+        """
         if not queries:
             return []
-        vectors = await asyncio.to_thread(lambda: [self._embedder.embed_query(q) for q in queries])
+        vectors = await asyncio.to_thread(lambda: [self._embedder.embed_query(query_prefix + q) for q in queries])
         only_this_repo = models.Filter(must=[_match("repo", repo), _match("kind", KIND_CHUNK)])
-        responses = await self._client.query_batch_points(
-            self.collection,
-            requests=[
+        if hybrid:
+            requests = [
+                models.QueryRequest(
+                    prefetch=[
+                        models.Prefetch(query=vector, using=VECTOR_NAME, filter=only_this_repo, limit=limit),
+                        models.Prefetch(
+                            query=sparse.query_vector(query), using=SPARSE_VECTOR_NAME, filter=only_this_repo, limit=limit
+                        ),
+                    ],
+                    query=models.RrfQuery(rrf=models.Rrf(k=RRF_K)),
+                    limit=limit,
+                    score_threshold=score_threshold,
+                    with_payload=True,
+                )
+                for query, vector in zip(queries, vectors, strict=True)
+            ]
+        else:
+            requests = [
                 models.QueryRequest(
                     query=vector,
                     using=VECTOR_NAME,
@@ -173,8 +219,8 @@ class DocIndex:
                     with_payload=True,
                 )
                 for vector in vectors
-            ],
-        )
+            ]
+        responses = await self._client.query_batch_points(self.collection, requests=requests)
         return [[_hit(point) for point in response.points if point.payload] for response in responses]
 
 

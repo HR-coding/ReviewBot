@@ -21,6 +21,10 @@ BGE_SMALL = "BAAI/bge-small-en-v1.5"
 BGE_SMALL_DIMENSION = 384
 BATCH_SIZE = 32
 
+# bge v1.5's instruction for short queries looking for passages. Whether a search
+# uses it is a retrieval setting (RetrievalSettings.query_prefix), not the model's.
+BGE_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
+
 
 class Embedder(Protocol):
     @property
@@ -41,12 +45,9 @@ class Embedder(Protocol):
 class BgeEmbedder:
     """bge-small-en-v1.5 on the CPU. The model is loaded on first use (about 130 MB, cached by Hugging Face)."""
 
-    def __init__(self, model_name: str = BGE_SMALL, *, dimension: int = BGE_SMALL_DIMENSION, query_prefix: str = "") -> None:
+    def __init__(self, model_name: str = BGE_SMALL, *, dimension: int = BGE_SMALL_DIMENSION) -> None:
         self._model_name = model_name
         self._dimension = dimension
-        # bge v1.5 suggests an instruction before SHORT queries; whether our diff-based
-        # queries need it is for the retrieval eval to decide, so it's off by default.
-        self._query_prefix = query_prefix
         self._model: SentenceTransformer | None = None
 
     @property
@@ -64,7 +65,7 @@ class BgeEmbedder:
         return vectors.tolist()
 
     def embed_query(self, text: str) -> list[float]:
-        return self._load().encode(self._query_prefix + text, normalize_embeddings=True).tolist()
+        return self._load().encode(text, normalize_embeddings=True).tolist()
 
     def load(self) -> None:
         """Load the model now (a server does this at startup, so no review waits for it)."""
