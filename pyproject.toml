@@ -19,6 +19,9 @@ dependencies = [
     "mcp[cli]>=2.3,<3",
     "packaging>=24",
     "pydantic-settings>=2.16.3",
+    "qdrant-client>=1.15",
+    "sentence-transformers>=5",
+    "torch>=2.15.0",
     "uvicorn>=0.54.0",
 ]
 
@@ -41,3 +44,12 @@ dev = [
 markers = ["docker: needs a docker daemon (and network for PyPI)"]
 addopts = "-m 'not docker'"
 testpaths = ["tests"]
+
+# CPU-only PyTorch for sentence-transformers: the default Linux wheel bundles CUDA (several GB).
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
