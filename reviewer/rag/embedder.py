@@ -66,6 +66,10 @@ class BgeEmbedder:
     def embed_query(self, text: str) -> list[float]:
         return self._load().encode(self._query_prefix + text, normalize_embeddings=True).tolist()
 
+    def load(self) -> None:
+        """Load the model now (a server does this at startup, so no review waits for it)."""
+        self._load()
+
     def _load(self) -> "SentenceTransformer":
         if self._model is None:
             from sentence_transformers import SentenceTransformer  # slow import (torch): only when needed
