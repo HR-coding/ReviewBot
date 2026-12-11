@@ -1,6 +1,6 @@
 """Tests for finding the repo docs relevant to a pull request."""
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 
 import pytest
 from qdrant_client import AsyncQdrantClient
@@ -8,8 +8,8 @@ from qdrant_client import AsyncQdrantClient
 from reviewer.diff.parser import FileDiff, parse_diff
 from reviewer.rag.chunker import chunk_markdown
 from reviewer.rag.index import DocHit, DocIndex
-from reviewer.rag.retrieve import RetrievalLimits, file_query, find_docs, select, symbols
-from tests.rag_helpers import KeywordEmbedder
+from reviewer.rag.retrieve import RetrievalSettings, file_query, find_docs, rerank, select, symbols
+from tests.rag_helpers import FakeEmbedder, KeywordEmbedder
 
 REPO = "octo-org/sample-repo"
 OTHER_REPO = "octo-org/other-repo"
@@ -126,12 +126,19 @@ async def index() -> AsyncGenerator[DocIndex, None]:
     await client.close()
 
 
+SQL = "docs/security.md > Security > SQL"
+LOGS = "docs/logging.md > Logging > Levels"
+TESTS = "CONTRIBUTING.md > Contributing > Tests"
+# Vector search only, cut at a cosine threshold.
+DENSE = RetrievalSettings(hybrid=False)
+
+
 @pytest.mark.anyio
 @pytest.mark.filterwarnings("ignore:Payload indexes have no effect")
-class TestFindDocs:
+class TestFindDocsDense:
     async def test_an_sql_change_finds_only_the_sql_section(self, index: DocIndex) -> None:
         files = [file_diff("app/db.py", ['cur.execute(f"SELECT * FROM t WHERE id = {i}")'])]
-        found = await find_docs(index, REPO, files)
+        found = await find_docs(index, REPO, files, limits=DENSE)
         assert [h.heading_path for h in found] == ["docs/security.md > Security > SQL"]
         assert found[0].text.startswith("## SQL")
 
@@ -140,14 +147,14 @@ class TestFindDocs:
             file_diff("app/db.py", ["cur.execute(sql_query)"]),
             file_diff("tests/test_db.py", ["def test_db():", "    assert run_pytest()"]),
         ]
-        found = await find_docs(index, REPO, files)
+        found = await find_docs(index, REPO, files, limits=DENSE)
         assert {h.heading_path for h in found} == {
             "docs/security.md > Security > SQL",
             "CONTRIBUTING.md > Contributing > Tests",
         }
 
     async def test_an_unrelated_change_finds_nothing(self, index: DocIndex) -> None:
-        assert await find_docs(index, REPO, [file_diff("calc.py", ["return a + b"])]) == []
+        assert await find_docs(index, REPO, [file_diff("calc.py", ["return a + b"])], limits=DENSE) == []
 
     async def test_another_repos_docs_are_never_returned(self, index: DocIndex) -> None:
         files = [file_diff("app/db.py", ["cur.execute(sql_query)"])]
@@ -161,6 +168,87 @@ class TestFindDocs:
 
     async def test_limits_are_applied(self, index: DocIndex) -> None:
         files = [file_diff("a.py", ["execute sql; logger.error; assert in pytest"])]
-        found = await find_docs(index, REPO, files, limits=RetrievalLimits(threshold=0.1, max_results=2))
+        found = await find_docs(index, REPO, files, limits=RetrievalSettings(hybrid=False, threshold=0.1, max_results=2))
         assert len(found) == 2
         assert found[0].score >= found[1].score
+
+    async def test_the_query_prefix_is_put_before_each_query(self, index: DocIndex) -> None:
+        embedder = index._embedder  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(embedder, KeywordEmbedder)
+        await find_docs(index, REPO, [file_diff("a.py", ["x = 2"])], limits=RetrievalSettings(query_prefix="Find: "))
+        assert len(embedder.queries) == 1
+        assert embedder.queries[0].startswith("Find: a.py\n")
+
+
+@pytest.fixture
+async def keyword_only_index() -> AsyncGenerator[DocIndex, None]:
+    """The DOCS with vectors that carry no meaning (hash-based): any ranking that
+    makes sense comes from the keyword side."""
+    client = AsyncQdrantClient(":memory:")
+    doc_index = DocIndex(client, FakeEmbedder())
+    await doc_index.ensure_collection()
+    await doc_index.index_repo(REPO, SHA, [c for path, text in DOCS.items() for c in chunk_markdown(path, text)])
+    yield doc_index
+    await client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.filterwarnings("ignore:Payload indexes have no effect")
+class TestFindDocsHybrid:
+    async def test_shared_words_rank_first_even_when_the_vectors_mean_nothing(self, keyword_only_index: DocIndex) -> None:
+        for added, expected in [
+            (["logger.error(exc_info=True)"], LOGS),
+            (['cur.execute(f"SELECT {sql_query}")'], SQL),
+            (["def test_x():", "    assert pytest"], TESTS),
+        ]:
+            found = await find_docs(keyword_only_index, REPO, [file_diff("app/x.py", added)])
+            assert found[0].heading_path == expected, added
+
+    async def test_scores_are_rrf_scores(self, keyword_only_index: DocIndex) -> None:
+        found = await find_docs(keyword_only_index, REPO, [file_diff("app/x.py", ["logger.error(exc_info=True)"])])
+        # Qdrant counts ranks from 0: first in both rankings scores 2/60, nothing more.
+        assert all(0 < h.score <= 2 / 60 + 1e-9 for h in found)
+        assert [h.score for h in found] == sorted((h.score for h in found), reverse=True)
+
+    async def test_another_repos_docs_are_never_returned(self, keyword_only_index: DocIndex) -> None:
+        assert await find_docs(keyword_only_index, OTHER_REPO, [file_diff("a.py", ["logger.error()"])]) == []
+
+    async def test_the_fused_threshold_cuts(self, keyword_only_index: DocIndex) -> None:
+        files = [file_diff("app/x.py", ["logger.error(exc_info=True)"])]
+        assert await find_docs(keyword_only_index, REPO, files, limits=RetrievalSettings(fused_threshold=0.05)) == []
+
+
+class ScriptedReranker:
+    """Scores a passage by the first of `scores`' keys it contains; records what it was asked."""
+
+    def __init__(self, scores: dict[str, float]) -> None:
+        self.scores = scores
+        self.calls: list[tuple[str, list[str]]] = []
+
+    def score(self, query: str, passages: Sequence[str]) -> list[float]:
+        self.calls.append((query, list(passages)))
+        return [next((v for k, v in self.scores.items() if k in p), 0.0) for p in passages]
+
+
+@pytest.mark.anyio
+@pytest.mark.filterwarnings("ignore:Payload indexes have no effect")
+class TestRerank:
+    async def test_the_reranker_decides_the_order_and_the_cut(self, index: DocIndex) -> None:
+        reranker = ScriptedReranker({"## Tests": 0.9, "## Levels": 0.4, "## SQL": 0.1})
+        files = [file_diff("app/db.py", ["cur.execute(sql_query)"])]
+        found = await find_docs(index, REPO, files, limits=RetrievalSettings(rerank_threshold=0.3), reranker=reranker)
+        assert [(h.heading_path, h.score) for h in found] == [(TESTS, 0.9), (LOGS, 0.4)]
+
+    async def test_it_reads_the_bare_query_and_the_section_path_with_the_text(self, index: DocIndex) -> None:
+        reranker = ScriptedReranker({})
+        files = [file_diff("app/db.py", ["cur.execute(sql_query)"])]
+        await find_docs(index, REPO, files, limits=RetrievalSettings(query_prefix="Find: "), reranker=reranker)
+        ((query, passages),) = reranker.calls
+        assert query.startswith("app/db.py\n")
+        assert len(passages) == len(DOCS)  # every candidate, no vector cut
+        assert f"{SQL}\n\n## SQL" in "\n".join(passages)
+
+    async def test_no_candidates_means_no_reranker_call(self) -> None:
+        reranker = ScriptedReranker({})
+        assert await rerank(reranker, "q", [], threshold=0.0) == []
+        assert reranker.calls == []

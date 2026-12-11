@@ -19,7 +19,7 @@ from reviewer.rag.chunker import chunk_markdown
 from reviewer.rag.embedder import BgeEmbedder
 from reviewer.rag.index import VECTOR_NAME, DocIndex
 from reviewer.rag.refresh import ensure_indexed
-from reviewer.rag.retrieve import find_docs
+from reviewer.rag.retrieve import RetrievalSettings, find_docs
 from tests.sandbox_helpers import E2E_REPO, e2e_target, real_github_token
 
 
@@ -103,10 +103,17 @@ SQL_ONLY_DIFF = """diff --git a/app/db.py b/app/db.py
 """
 
 
-async def test_an_sql_only_diff_retrieves_only_the_sql_section(index: DocIndex) -> None:
+async def test_an_sql_only_diff_ranks_the_sql_section_first(index: DocIndex) -> None:
     chunks = [c for path, text in DOCS.items() for c in chunk_markdown(path, text)]
     await index.index_repo(REPO, SHA, chunks)
     found = await find_docs(index, REPO, parse_diff(SQL_ONLY_DIFF))
+    assert found[0].heading_path == "docs/security.md > Security > SQL queries"
+
+
+async def test_the_cosine_threshold_keeps_only_the_sql_section(index: DocIndex) -> None:
+    chunks = [c for path, text in DOCS.items() for c in chunk_markdown(path, text)]
+    await index.index_repo(REPO, SHA, chunks)
+    found = await find_docs(index, REPO, parse_diff(SQL_ONLY_DIFF), limits=RetrievalSettings(hybrid=False))
     assert [h.heading_path for h in found] == ["docs/security.md > Security > SQL queries"]
 
 

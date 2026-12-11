@@ -6,7 +6,9 @@ import pytest
 from qdrant_client import AsyncQdrantClient, models
 
 from reviewer.rag.chunker import Chunk
+from reviewer.rag import sparse
 from reviewer.rag.index import (
+    SPARSE_VECTOR_NAME,
     VECTOR_NAME,
     DocIndex,
     IndexMismatchError,
@@ -61,7 +63,7 @@ async def stored_chunks(client: AsyncQdrantClient, index: DocIndex, repo: str = 
 
 class TestNames:
     def test_collection_name_is_safe_and_names_the_model(self) -> None:
-        assert collection_name("BAAI/bge-small-en-v1.5") == "repo_docs__BAAI-bge-small-en-v1-5"
+        assert collection_name("BAAI/bge-small-en-v1.5") == "repo_docs_v2__BAAI-bge-small-en-v1-5"
 
     def test_chunk_id_ignores_the_commit_but_not_the_chunk(self) -> None:
         base = chunk_id(REPO, chunk())
@@ -89,6 +91,14 @@ class TestCollection:
         with pytest.raises(IndexMismatchError):
             await DocIndex(client, FakeEmbedder()).ensure_collection()
 
+    async def test_a_collection_without_the_keyword_vector_is_refused(self, client: AsyncQdrantClient) -> None:
+        await client.create_collection(
+            collection_name("fake-model"),
+            vectors_config={VECTOR_NAME: models.VectorParams(size=8, distance=models.Distance.COSINE)},
+        )
+        with pytest.raises(IndexMismatchError, match="bm25"):
+            await DocIndex(client, FakeEmbedder()).ensure_collection()
+
     async def test_each_model_gets_its_own_collection(self, client: AsyncQdrantClient) -> None:
         a = DocIndex(client, FakeEmbedder("model-a"))
         b = DocIndex(client, FakeEmbedder("model-b", dimension=4))
@@ -110,6 +120,18 @@ class TestIndexRepo:
         assert stored["two"]["path"] == "docs/a.md"
         assert stored["two"]["heading_path"] == "docs/a.md > A"
         assert (stored["two"]["start_line"], stored["two"]["end_line"]) == (10, 12)
+
+    async def test_each_chunk_also_gets_a_keyword_vector_of_its_embed_text(
+        self, client: AsyncQdrantClient, index: DocIndex
+    ) -> None:
+        stored = chunk(text="## Logging\n\nCall logger.error once.")
+        await index.index_repo(REPO, SHA_1, [stored])
+        (point,) = await client.retrieve(index.collection, [chunk_id(REPO, stored)], with_vectors=True)
+        assert isinstance(point.vector, dict)
+        vector = point.vector[SPARSE_VECTOR_NAME]
+        assert isinstance(vector, models.SparseVector)
+        expected = {sparse.token_id(t) for t in sparse.tokenize(stored.embed_text)}
+        assert set(vector.indices) == expected
 
     async def test_embeds_the_embed_text(self, client: AsyncQdrantClient) -> None:
         embedder = FakeEmbedder()

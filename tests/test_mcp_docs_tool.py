@@ -103,8 +103,9 @@ async def find(client: Client, diff: str = SQL_DIFF, repo: str = REPO) -> RepoDo
 async def test_finds_the_sql_section_for_an_sql_diff(github: FakeGitHub, tmp_path: Path) -> None:
     async with Client(server(github, tmp_path, FakeDocs())) as client:
         found = await find(client)
-    assert [d.heading_path for d in found.docs] == ["docs/security.md > Security > SQL"]
-    (doc,) = found.docs
+    # Hybrid search returns its top hits even when they barely match: the SQL section comes first.
+    assert found.docs[0].heading_path == "docs/security.md > Security > SQL"
+    doc = found.docs[0]
     assert doc.text.startswith("## SQL")
     assert (doc.start_line, doc.end_line) == (3, 5)
 
@@ -155,4 +156,4 @@ async def test_the_docs_index_is_closed_at_shutdown(github: FakeGitHub, tmp_path
 async def test_the_host_receives_the_docs_as_models(github: FakeGitHub, tmp_path: Path) -> None:
     async with Client(server(github, tmp_path, FakeDocs())) as client:
         docs = await ReviewServer(client).find_repo_docs(REPO, SQL_DIFF)
-    assert [(d.path, d.heading_path) for d in docs] == [("docs/security.md", "docs/security.md > Security > SQL")]
+    assert (docs[0].path, docs[0].heading_path) == ("docs/security.md", "docs/security.md > Security > SQL")
