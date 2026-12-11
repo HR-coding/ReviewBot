@@ -15,6 +15,7 @@ dependencies = [
     "google-genai>=3.6.1",
     "httpx>=0.28.1",
     "httpx2>=2.16.2",
+    "markdown-it-py>=4",
     "mcp[cli]>=2.3,<3",
     "packaging>=24",
     "pydantic-settings>=2.16.3",

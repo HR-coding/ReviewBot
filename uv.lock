@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -442,6 +442,7 @@ dependencies = [
     { name = "google-genai" },
     { name = "httpx" },
     { name = "httpx2" },
+    { name = "markdown-it-py" },
     { name = "mcp", extra = ["cli"] },
     { name = "packaging" },
     { name = "pydantic-settings" },
@@ -462,6 +463,7 @@ requires-dist = [
     { name = "google-genai", specifier = ">=3.6.1" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "httpx2", specifier = ">=2.16.2" },
+    { name = "markdown-it-py", specifier = ">=4" },
     { name = "mcp", extras = ["cli"], specifier = ">=2.3,<3" },
     { name = "packaging", specifier = ">=24" },
     { name = "pydantic-settings", specifier = ">=2.16.3" },
