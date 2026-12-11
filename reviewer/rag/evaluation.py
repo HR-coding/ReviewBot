@@ -21,13 +21,33 @@ retrieve with the production limits.
 
 import tomllib
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from reviewer.diff.filters import filter_files
 from reviewer.diff.parser import parse_diff
+from reviewer.rag.embedder import BGE_QUERY_INSTRUCTION
 from reviewer.rag.index import DocIndex
-from reviewer.rag.retrieve import DEFAULT_RETRIEVAL_LIMITS, RetrievalLimits, find_docs
+from reviewer.rag.reranker import Reranker
+from reviewer.rag.retrieve import DEFAULT_RETRIEVAL_SETTINGS, RetrievalSettings, find_docs
+
+# The configurations the eval compares (no free parameter sweep).
+# name -> (bge query instruction before queries?, scoring: dense | hybrid | rerank)
+VARIANTS: dict[str, tuple[bool, str]] = {
+    "baseline": (False, "dense"),
+    "prefix": (True, "dense"),
+    "hybrid": (False, "hybrid"),
+    "prefix+hybrid": (True, "hybrid"),
+    "rerank": (False, "rerank"),
+    "prefix+rerank": (True, "rerank"),
+}
+# Cut-offs shown per scoring, to pick the production one from. Each scoring has
+# its own scale: cosine similarity, RRF score (at most 2/60 with k=60), reranker 0–1.
+CUTOFFS: dict[str, tuple[float, ...]] = {
+    "dense": (0.6, 0.65, 0.7, 0.72, 0.74, 0.76, 0.78, 0.8),
+    "hybrid": (0.0, 0.016, 0.02, 0.025, 0.028, 0.03, 0.032),
+    "rerank": (0.0, 0.02, 0.05, 0.1, 0.2, 0.5),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,15 +129,62 @@ async def run_cases(
     cases: list[EvalCase],
     get_diff: Callable[[EvalCase], Awaitable[str]],
     *,
-    limits: RetrievalLimits = DEFAULT_RETRIEVAL_LIMITS,
+    limits: RetrievalSettings = DEFAULT_RETRIEVAL_SETTINGS,
+    reranker: Reranker | None = None,
 ) -> list[CaseResult]:
     """Retrieve for every case, as a review would: parse, drop skipped files, find docs."""
     results = []
     for case in cases:
         kept, _ = filter_files(parse_diff(await get_diff(case)))
-        hits = await find_docs(index, repo, kept, limits=limits)
+        hits = await find_docs(index, repo, kept, limits=limits, reranker=reranker)
         results.append(CaseResult(case, tuple(h.heading_path for h in hits), tuple(h.score for h in hits)))
     return results
+
+
+def variant_settings(name: str, base: RetrievalSettings = DEFAULT_RETRIEVAL_SETTINGS) -> tuple[RetrievalSettings, bool]:
+    """(settings, use the reranker?) for a variant, with NO cut-off, so `cut_at`
+    can show any cut-off afterwards without running again."""
+    prefix, scoring = VARIANTS[name]
+    settings = replace(
+        base,
+        query_prefix=BGE_QUERY_INSTRUCTION if prefix else "",
+        hybrid=scoring == "hybrid",
+        threshold=-1.0,  # cosine is never below -1
+        fused_threshold=0.0,
+        rerank_threshold=0.0,
+    )
+    return settings, scoring == "rerank"
+
+
+def production_cutoff(name: str, base: RetrievalSettings = DEFAULT_RETRIEVAL_SETTINGS) -> float:
+    """The cut-off the given settings would apply for this variant's scoring."""
+    scoring = VARIANTS[name][1]
+    return {"dense": base.threshold, "hybrid": base.fused_threshold, "rerank": base.rerank_threshold}[scoring]
+
+
+def cut_at(results: list[CaseResult], threshold: float) -> list[CaseResult]:
+    """The results as if retrieval had dropped everything scoring under `threshold`.
+
+    Exact for count caps (hits are best first); the character budget could have let
+    a lower chunk in after a dropped one, which this can't see.
+    """
+    cut = []
+    for result in results:
+        kept = [(p, s) for p, s in zip(result.retrieved, result.scores, strict=True) if s >= threshold]
+        cut.append(CaseResult(result.case, tuple(p for p, _ in kept), tuple(s for _, s in kept)))
+    return cut
+
+
+def compare_table(rows: dict[str, Summary]) -> str:
+    """One line per configuration: the summary metrics side by side."""
+    width = max(len(name) for name in rows)
+    lines = [f"{'configuration'.ljust(width)}  recall@5   MRR  precision  clean negatives"]
+    for name, summary in rows.items():
+        lines.append(
+            f"{name.ljust(width)}  {_pct(summary.recall):>8}  {_num(summary.mrr):>4}  "
+            f"{_pct(summary.precision):>9}  {_pct(summary.clean_negatives):>15}"
+        )
+    return "\n".join(lines)
 
 
 def summarize(results: list[CaseResult]) -> Summary:
@@ -187,3 +254,49 @@ def _pct(value: float | None) -> str:
 
 def _num(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.2f}"
+
+
+async def run_variants(
+    index: DocIndex,
+    repo: str,
+    cases: list[EvalCase],
+    get_diff: Callable[[EvalCase], Awaitable[str]],
+    names: list[str],
+    make_reranker: Callable[[], Reranker],
+) -> dict[str, list[CaseResult]]:
+    """Every case under every named variant. The reranker is made once, only if a variant needs it."""
+    reranker: Reranker | None = None
+    raw: dict[str, list[CaseResult]] = {}
+    for name in names:
+        settings, use_reranker = variant_settings(name)
+        if use_reranker and reranker is None:
+            reranker = make_reranker()
+        raw[name] = await run_cases(index, repo, cases, get_diff, limits=settings, reranker=reranker if use_reranker else None)
+    return raw
+
+
+def report_variants(raw: dict[str, list[CaseResult]]) -> tuple[str, dict]:
+    """Text report and JSON for the variants run by `run_variants`.
+
+    Each variant is shown at the production cut-off for its scoring, then at
+    every value in CUTOFFS for that scoring. With one variant, the per-case
+    detail (at the production cut-off) is included too.
+    """
+    final: dict[str, list[CaseResult]] = {}
+    rows: dict[str, Summary] = {}
+    for name, results in raw.items():
+        cutoff = production_cutoff(name)
+        final[name] = cut_at(results, cutoff)
+        rows[f"{name} (cut {cutoff:g})"] = summarize(final[name])
+    for name, results in raw.items():
+        for cutoff in CUTOFFS[VARIANTS[name][1]]:
+            rows[f"  {name} cut {cutoff:g}"] = summarize(cut_at(results, cutoff))
+
+    parts = []
+    if len(final) == 1:
+        (only,) = final.values()
+        parts.append(format_report(only, summarize(only)))
+        parts.append("")
+    parts.append(compare_table(rows))
+    data = {name: to_json(results, summarize(results)) for name, results in final.items()}
+    return "\n".join(parts), {"variants": data}

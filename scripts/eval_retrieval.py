@@ -21,7 +21,8 @@ from reviewer.config import PROJECT_ROOT
 from reviewer.rag.chunker import chunk_markdown
 from reviewer.rag.corpus import collect_docs
 from reviewer.rag.embedder import BgeEmbedder
-from reviewer.rag.evaluation import EvalCase, format_report, load_cases, run_cases, summarize, to_json
+from reviewer.rag.evaluation import VARIANTS, EvalCase, load_cases, report_variants, run_variants
+from reviewer.rag.reranker import BgeReranker
 from reviewer.rag.index import DocIndex
 
 DEFAULT_TRUTH = PROJECT_ROOT / ".claude" / "evals" / "truth.toml"
@@ -29,7 +30,7 @@ EVAL_REPO = "eval/offline"  # the in-memory index's name for the corpus
 EVAL_SHA = "0" * 40
 
 
-async def evaluate(truth: Path) -> tuple[str, dict]:
+async def evaluate(truth: Path, names: list[str]) -> tuple[str, dict]:
     cases = [case for case in load_cases(truth) if case.diff_file is not None]
     docs = collect_docs(truth.parent / "corpus")
     chunks = [chunk for doc in docs for chunk in chunk_markdown(doc.path, doc.text)]
@@ -44,23 +45,26 @@ async def evaluate(truth: Path) -> tuple[str, dict]:
             assert case.diff_file is not None
             return case.diff_file.read_text(encoding="utf-8")
 
-        results = await run_cases(index, EVAL_REPO, cases, read_diff)
+        raw = await run_variants(index, EVAL_REPO, cases, read_diff, names, BgeReranker)
     finally:
         await client.close()
 
-    summary = summarize(results)
-    header = f"Offline retrieval eval: {len(docs)} docs, {len(chunks)} chunks\n"
-    return header + format_report(results, summary), to_json(results, summary)
+    report, data = report_variants(raw)
+    header = f"Offline retrieval eval: {len(docs)} docs, {len(chunks)} chunks, {len(cases)} cases\n\n"
+    return header + report, data
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--truth", type=Path, default=DEFAULT_TRUTH)
+    parser.add_argument("--variant", choices=list(VARIANTS), default="baseline", help="configuration to run")
+    parser.add_argument("--all", action="store_true", help="run every variant and compare them")
     parser.add_argument("--save", action="store_true", help="write the results as JSON next to the truth file")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
 
-    report, data = asyncio.run(evaluate(args.truth))
+    names = list(VARIANTS) if args.all else [args.variant]
+    report, data = asyncio.run(evaluate(args.truth, names))
     print(report)
     if args.save:
         out = args.truth.parent / "results" / f"offline-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
