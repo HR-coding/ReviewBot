@@ -22,6 +22,16 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr = SecretStr("")
     # The repo-docs index. Bound to localhost: Qdrant has no auth by default.
     qdrant_url: str = "http://127.0.0.1:6333"
+    # The long-lived MCP server. It holds the GitHub token and can post comments,
+    # so every request must carry this secret, even on localhost: any local
+    # process can reach 127.0.0.1. Both the server and the webhook read it.
+    mcp_server_token: SecretStr = Field(min_length=32)
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 8100
+
+    @property
+    def mcp_url(self) -> str:
+        return f"http://{self.mcp_host}:{self.mcp_port}/mcp"
 
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
