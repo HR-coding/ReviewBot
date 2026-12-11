@@ -22,6 +22,7 @@ import re
 import uuid
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
 from qdrant_client import AsyncQdrantClient, models
 
@@ -56,6 +57,19 @@ def chunk_id(repo: str, chunk: Chunk) -> str:
 
 def marker_id(repo: str) -> str:
     return str(uuid.uuid5(POINT_NAMESPACE, f"{KIND_MARKER}\0{repo}"))
+
+
+@dataclass(frozen=True, slots=True)
+class DocHit:
+    """One stored chunk that matched a search, with its cosine similarity."""
+
+    id: str
+    score: float
+    path: str
+    heading_path: str
+    text: str
+    start_line: int
+    end_line: int
 
 
 class IndexMismatchError(Exception):
@@ -139,6 +153,42 @@ class DocIndex:
         )
         logger.info("Indexed %s@%s: %d chunks", repo, sha[:7], len(points))
         return len(points)
+
+
+    async def search(self, repo: str, queries: Sequence[str], *, limit: int, score_threshold: float) -> list[list[DocHit]]:
+        """For each query, `repo`'s chunks scoring at least `score_threshold`, best first (at most `limit`)."""
+        if not queries:
+            return []
+        vectors = await asyncio.to_thread(lambda: [self._embedder.embed_query(q) for q in queries])
+        only_this_repo = models.Filter(must=[_match("repo", repo), _match("kind", KIND_CHUNK)])
+        responses = await self._client.query_batch_points(
+            self.collection,
+            requests=[
+                models.QueryRequest(
+                    query=vector,
+                    using=VECTOR_NAME,
+                    filter=only_this_repo,
+                    limit=limit,
+                    score_threshold=score_threshold,
+                    with_payload=True,
+                )
+                for vector in vectors
+            ],
+        )
+        return [[_hit(point) for point in response.points if point.payload] for response in responses]
+
+
+def _hit(point: models.ScoredPoint) -> DocHit:
+    payload = point.payload or {}
+    return DocHit(
+        id=str(point.id),
+        score=point.score,
+        path=payload["path"],
+        heading_path=payload["heading_path"],
+        text=payload["text"],
+        start_line=payload["start_line"],
+        end_line=payload["end_line"],
+    )
 
 
 def _payload(repo: str, sha: str, chunk: Chunk) -> dict:
