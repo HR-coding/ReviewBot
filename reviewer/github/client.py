@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 ACCEPT_JSON = {"Accept": "application/vnd.github+json"}
 ACCEPT_DIFF = {"Accept": "application/vnd.github.diff"}
+ACCEPT_SHA = {"Accept": "application/vnd.github.sha"}
 
 # Hidden marker (invisible once GitHub renders the Markdown) that identifies the
 # bot's review comment, so a later push updates it instead of adding another.
@@ -231,6 +232,30 @@ class GitHubClient:
         except ValueError as err:
             raise GitHubAPIError(f"contents of {path}: response is not JSON") from err
         return _file_bytes(data, path, max_bytes=max_bytes)
+
+    async def get_default_branch_sha(self, repo: str) -> str:
+        """The commit sha at the head of `repo`'s default branch.
+
+        Two requests: the repository (for the branch name), then that branch's
+        head commit with the `sha` media type, which answers the bare sha as text.
+        Raises ValueError for a bad repo name (nothing is sent), GitHubAPIError otherwise.
+        """
+        if not is_valid_repo(repo):
+            raise ValueError(f"not an owner/name repo: {repo!r}")
+
+        response = await self._request("GET", f"/repos/{repo}", headers=ACCEPT_JSON)
+        try:
+            branch = response.json()["default_branch"]
+        except (ValueError, KeyError, TypeError) as err:
+            raise GitHubAPIError(f"repository {repo}: no default_branch in the response") from err
+        if not isinstance(branch, str) or not branch:
+            raise GitHubAPIError(f"repository {repo}: default_branch is not a branch name")
+
+        response = await self._request("GET", f"/repos/{repo}/commits/{quote(branch, safe='/')}", headers=ACCEPT_SHA)
+        sha = response.text.strip()
+        if not is_valid_sha(sha):
+            raise GitHubAPIError(f"head of {repo}@{branch}: not a commit sha")
+        return sha
 
     # ------------------------------------------------------------------
     # Comments (a PR's conversation comments live in the issues API)
