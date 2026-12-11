@@ -8,6 +8,7 @@ from collections.abc import Callable
 from reviewer.ingest import webhook
 from reviewer.agent.nodes import ReviewError
 from reviewer.agent.mcp_host import CheckRecord, PinnedArguments, ServerToolError
+from reviewer.rag.models import RepoDoc
 from reviewer.sandbox.data_models import CheckResult, Failure
 
 DIFFS_DIR = Path(__file__).parent / "fixtures" / "diffs"
@@ -341,6 +342,36 @@ class TestPostedComment:
                 head_sha=payload["pull_request"]["head"]["sha"],
             )
         ]
+
+    def test_repo_docs_for_the_reviewed_files_go_to_the_review(self, post_webhook, opened, fake_server, fake_review):
+        payload = json.loads(opened)
+        doc = RepoDoc(path="docs/a.md", heading_path="docs/a.md > A", start_line=1, end_line=3, text="## A", score=0.7)
+        fake_server.docs_to_return = [doc]
+
+        post_webhook("pull_request", opened, delivery="delivery-31")
+
+        # Asked for the same diff the model reviews, for the event's repo.
+        assert fake_server.docs_requested == [(payload["repository"]["full_name"], fake_server.diff_to_return)]
+        assert fake_review.docs == [[doc]]
+        (_, _, body), = fake_server.comments_posted
+        assert "docs/a.md" not in body  # the comment never lists the docs
+
+    def test_no_docs_are_looked_up_when_nothing_is_reviewed(self, post_webhook, opened, fake_server, fake_review):
+        fake_server.diff_to_return = (DIFFS_DIR / "06_binary.diff").read_bytes().decode("utf-8")
+
+        post_webhook("pull_request", opened, delivery="delivery-32")
+
+        assert fake_server.docs_requested == []
+
+    def test_no_docs_are_looked_up_for_a_diff_too_big_to_review(
+        self, post_webhook, opened, fake_server, fake_review, monkeypatch
+    ):
+        monkeypatch.setattr(webhook, "MAX_DIFF_CHARS", 10)
+
+        post_webhook("pull_request", opened, delivery="delivery-33")
+
+        assert fake_server.docs_requested == []
+        assert fake_review.docs == [[]]
 
     def test_checks_that_ran_are_listed_under_the_review(self, post_webhook, opened, fake_server, fake_review):
         failed = CheckResult(

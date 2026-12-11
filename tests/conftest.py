@@ -3,6 +3,7 @@ import os
 # load env variables before imports
 os.environ["WEBHOOK_SECRET"] = "test-webhook-secret-0123"  # >= 16 chars (config enforces it)
 os.environ["GITHUB_TOKEN"] = "test-token"
+os.environ["MCP_SERVER_TOKEN"] = "test-mcp-server-token-0123456789abcdef"  # >= 32 chars (config enforces it)
 # Never let tests see the real Gemini key from .env: a test that forgets to patch
 # the LLM then fails safely instead of spending quota and sending code to Google.
 os.environ["GEMINI_API_KEY"] = "test-gemini-key"
@@ -19,6 +20,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from reviewer.agent.mcp_host import CheckRecord, PinnedArguments, ReviewOutcome  # noqa: E402
 from reviewer.ingest import webhook  # noqa: E402
+from reviewer.rag.models import RepoDoc  # noqa: E402
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -144,11 +146,17 @@ class FakeReviewServer:
         self.diff_to_return = (FIXTURES_DIR / "diffs" / "16_multi_file.diff").read_bytes().decode("utf-8")
         self.error_to_raise: Exception | None = None
         self.comments_posted: list[tuple[str, int, str]] = []
+        self.docs_to_return: list[RepoDoc] = []
+        self.docs_requested: list[tuple[str, str]] = []  # (repo, diff)
 
     async def get_pr_diff(self, repo: str, number: int) -> str:
         if self.error_to_raise is not None:
             raise self.error_to_raise
         return self.diff_to_return
+
+    async def find_repo_docs(self, repo: str, diff: str) -> list[RepoDoc]:
+        self.docs_requested.append((repo, diff))
+        return list(self.docs_to_return)
 
     async def post_review_comment(self, repo: str, number: int, body: str) -> str:
         self.comments_posted.append((repo, number, body))
@@ -182,10 +190,14 @@ class FakeReview:
         self.error_to_raise: Exception | None = None
         self.diffs_reviewed: list[str] = []
         self.pinned: list[PinnedArguments] = []
+        self.docs: list[list[RepoDoc] | None] = []
 
-    async def __call__(self, diff: str, *, pinned: PinnedArguments, server: object) -> ReviewOutcome:
+    async def __call__(
+        self, diff: str, *, pinned: PinnedArguments, server: object, docs: list[RepoDoc] | None = None
+    ) -> ReviewOutcome:
         self.diffs_reviewed.append(diff)
         self.pinned.append(pinned)
+        self.docs.append(docs)
         if self.error_to_raise is not None:
             raise self.error_to_raise
         return ReviewOutcome(self.review_to_return, list(self.checks_to_return))
