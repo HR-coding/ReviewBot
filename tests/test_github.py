@@ -764,6 +764,58 @@ class TestGetFile:
         assert requests == []
 
 
+class TestGetDefaultBranchSha:
+    """`get_default_branch_sha` asks for the branch name, then that branch's head as a bare sha."""
+
+    @pytest.mark.anyio
+    async def test_reads_the_branch_then_its_head(self, make_client):
+        handler, requests = scripted(
+            httpx.Response(200, json={"default_branch": "main"}),
+            httpx.Response(200, text=SHA + "\n"),
+        )
+        async with make_client(handler) as gh:
+            assert await gh.get_default_branch_sha("owner/name") == SHA
+
+        assert [r.url.path for r in requests] == ["/repos/owner/name", "/repos/owner/name/commits/main"]
+        assert requests[1].headers["accept"] == "application/vnd.github.sha"
+
+    @pytest.mark.anyio
+    async def test_branch_names_with_special_characters_are_quoted(self, make_client):
+        handler, requests = scripted(
+            httpx.Response(200, json={"default_branch": "release/v1?x#y"}),
+            httpx.Response(200, text=SHA),
+        )
+        async with make_client(handler) as gh:
+            await gh.get_default_branch_sha("owner/name")
+
+        assert requests[1].url.raw_path == b"/repos/owner/name/commits/release/v1%3Fx%23y"
+
+    @pytest.mark.anyio
+    async def test_bad_repo_sends_nothing(self, make_client):
+        handler, requests = scripted()
+        async with make_client(handler) as gh:
+            with pytest.raises(ValueError):
+                await gh.get_default_branch_sha("../etc")
+        assert requests == []
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("body", [{}, {"default_branch": ""}, {"default_branch": 3}, ["main"]])
+    async def test_missing_branch_name_is_an_api_error(self, make_client, body):
+        handler, requests = scripted(httpx.Response(200, json=body))
+        async with make_client(handler) as gh:
+            with pytest.raises(GitHubAPIError):
+                await gh.get_default_branch_sha("owner/name")
+        assert len(requests) == 1
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("text", ["", "not-a-sha", SHA[:7], '{"sha": "x"}'])
+    async def test_an_answer_that_is_not_a_sha_is_an_api_error(self, make_client, text):
+        handler, _ = scripted(httpx.Response(200, json={"default_branch": "main"}), httpx.Response(200, text=text))
+        async with make_client(handler) as gh:
+            with pytest.raises(GitHubAPIError):
+                await gh.get_default_branch_sha("owner/name")
+
+
 class TestIsValidSha:
     def test_valid(self):
         assert is_valid_sha(SHA)
