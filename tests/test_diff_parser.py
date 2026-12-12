@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from reviewer.diff.parser import DiffLine, DiffParseError, FileDiff, parse_diff, summarize_diff
+from reviewer.diff.parser import DiffLine, DiffParseError, FileDiff, parse_diff
 
 DIFFS_DIR = Path(__file__).parent / "fixtures" / "diffs"
 ALL_DIFFS = sorted(DIFFS_DIR.glob("*.diff"))
@@ -41,6 +41,12 @@ def all_lines(file: FileDiff) -> list[DiffLine]:
     return [line for hunk in file.hunks for line in hunk.lines]
 
 
+def totals(diff: str) -> tuple[int, int, int]:
+    """(files, additions, deletions) as the parser counts them."""
+    files = parse_diff(diff)
+    return len(files), sum(f.additions for f in files), sum(f.deletions for f in files)
+
+
 def numstat_totals(name: str) -> tuple[int, int, int]:
     """(files, additions, deletions) from git's --numstat ("-" = binary = 0)."""
     rows = (DIFFS_DIR / f"{name}.numstat").read_text().splitlines()
@@ -64,7 +70,7 @@ class TestAgainstGit:
         [p.stem for p in ALL_DIFFS if (DIFFS_DIR / f"{p.stem}.numstat").exists()],
     )
     def test_counts_match_numstat(self, name):
-        assert summarize_diff(read_diff(name)) == numstat_totals(name)
+        assert totals(read_diff(name)) == numstat_totals(name)
 
     @pytest.mark.parametrize("name", [p.stem for p in ALL_DIFFS])
     def test_raw_slices_rebuild_the_diff_exactly(self, name):
@@ -255,7 +261,6 @@ class TestErrors:
 
     def test_empty_diff(self):
         assert parse_diff("") == []
-        assert summarize_diff("") == (0, 0, 0)
 
     def test_truncated_diff(self):
         # Cut off the last line of a hunk that promised more.

@@ -249,12 +249,6 @@ def parse_diff(text: str) -> list[FileDiff]:
     return files
 
 
-def summarize_diff(diff: str) -> tuple[int, int, int]:
-    """Count (files, additions, deletions) for the placeholder comment, using the real parser."""
-    files = parse_diff(diff)
-    return len(files), sum(f.additions for f in files), sum(f.deletions for f in files)
-
-
 def _header_path(raw: str, prefix: str) -> str | None:
     """Path from a `--- ` / `+++ ` line; None for /dev/null.
 
