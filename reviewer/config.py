@@ -19,7 +19,6 @@ class Settings(BaseSettings):
     # The API model ID (from `client.models.list()`), not the display name.
     # Must be usable on your key's free tier; override with GEMINI_MODEL in .env.
     gemini_model: str = "gemini-3.5-flash"
-    anthropic_api_key: SecretStr = SecretStr("")
     # The repo-docs index. Bound to localhost: Qdrant has no auth by default.
     qdrant_url: str = "http://127.0.0.1:6333"
     # The long-lived MCP server. It holds the GitHub token and can post comments,
