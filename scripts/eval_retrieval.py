@@ -21,6 +21,8 @@ from reviewer.config import PROJECT_ROOT
 from reviewer.rag.chunker import chunk_markdown
 from reviewer.rag.corpus import collect_docs
 from reviewer.rag.embedder import BgeEmbedder
+from reviewer.agent.doc_picker import pick_docs
+from reviewer.rag.evaluation import paced
 from reviewer.rag.evaluation import VARIANTS, EvalCase, load_cases, report_variants, run_variants
 from reviewer.rag.reranker import BgeReranker
 from reviewer.rag.index import DocIndex
@@ -28,6 +30,10 @@ from reviewer.rag.index import DocIndex
 DEFAULT_TRUTH = PROJECT_ROOT / ".claude" / "evals" / "truth.toml"
 EVAL_REPO = "eval/offline"  # the in-memory index's name for the corpus
 EVAL_SHA = "0" * 40
+
+# The free Gemini tier allows 15 requests a minute: stay under it so no case
+# silently falls back to the search order.
+PICK_INTERVAL = 4.5
 
 
 async def evaluate(truth: Path, names: list[str]) -> tuple[str, dict]:
@@ -45,7 +51,7 @@ async def evaluate(truth: Path, names: list[str]) -> tuple[str, dict]:
             assert case.diff_file is not None
             return case.diff_file.read_text(encoding="utf-8")
 
-        raw = await run_variants(index, EVAL_REPO, cases, read_diff, names, BgeReranker)
+        raw = await run_variants(index, EVAL_REPO, cases, read_diff, names, BgeReranker, pick=paced(pick_docs, PICK_INTERVAL))
     finally:
         await client.close()
 
@@ -57,13 +63,13 @@ async def evaluate(truth: Path, names: list[str]) -> tuple[str, dict]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--truth", type=Path, default=DEFAULT_TRUTH)
-    parser.add_argument("--variant", choices=list(VARIANTS), default="baseline", help="configuration to run")
+    parser.add_argument("--variant", nargs="+", choices=list(VARIANTS), default=["baseline"], help="configurations to run")
     parser.add_argument("--all", action="store_true", help="run every variant and compare them")
     parser.add_argument("--save", action="store_true", help="write the results as JSON next to the truth file")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
 
-    names = list(VARIANTS) if args.all else [args.variant]
+    names = list(VARIANTS) if args.all else args.variant
     report, data = asyncio.run(evaluate(args.truth, names))
     print(report)
     if args.save:
