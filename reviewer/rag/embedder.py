@@ -21,11 +21,6 @@ BGE_SMALL = "BAAI/bge-small-en-v1.5"
 BGE_SMALL_DIMENSION = 384
 BATCH_SIZE = 32
 
-# bge v1.5's instruction for short queries looking for passages. Whether a search
-# uses it is a retrieval setting (RetrievalSettings.query_prefix), not the model's.
-BGE_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
-
-
 class Embedder(Protocol):
     @property
     def model_name(self) -> str:

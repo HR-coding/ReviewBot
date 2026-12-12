@@ -26,7 +26,6 @@ from reviewer.rag.embedder import BgeEmbedder
 from reviewer.agent.doc_picker import pick_docs
 from reviewer.rag.evaluation import paced
 from reviewer.rag.evaluation import VARIANTS, EvalCase, load_cases, report_variants, run_variants
-from reviewer.rag.reranker import BgeReranker
 from reviewer.rag.index import DocIndex
 from reviewer.rag.refresh import ensure_indexed
 
@@ -54,7 +53,7 @@ async def evaluate(truth: Path, repo: str, names: list[str]) -> tuple[str, dict]
                 assert case.pr is not None
                 return await gh.get_pr_diff(repo, case.pr)
 
-            raw = await run_variants(index, repo, cases, fetch_diff, names, BgeReranker, pick=paced(pick_docs, PICK_INTERVAL))
+            raw = await run_variants(index, repo, cases, fetch_diff, names, pick=paced(pick_docs, PICK_INTERVAL))
     finally:
         await client.close()
 

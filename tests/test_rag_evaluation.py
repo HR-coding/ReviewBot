@@ -1,13 +1,11 @@
 """Tests for the retrieval eval metrics and case loading."""
 
-from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 from qdrant_client import AsyncQdrantClient
 
 from reviewer.rag.chunker import chunk_markdown
-from reviewer.rag.embedder import BGE_QUERY_INSTRUCTION
 from reviewer.rag.evaluation import (
     CUTOFFS,
     VARIANTS,
@@ -136,26 +134,20 @@ async def test_run_cases_retrieves_like_a_review() -> None:
 class TestVariants:
     def test_each_variant_runs_without_a_cut(self) -> None:
         for name in VARIANTS:
-            settings, _ = variant_settings(name)
-            assert (settings.threshold, settings.fused_threshold, settings.rerank_threshold) == (-1.0, 0.0, 0.0)
+            settings = variant_settings(name)
+            assert (settings.threshold, settings.fused_threshold) == (-1.0, 0.0)
 
     @pytest.mark.parametrize(
-        ("name", "prefix", "hybrid", "rerank"),
-        [
-            ("baseline", "", False, False),
-            ("prefix", BGE_QUERY_INSTRUCTION, False, False),
-            ("hybrid", "", True, False),
-            ("prefix+rerank", BGE_QUERY_INSTRUCTION, False, True),
-        ],
+        ("name", "hybrid", "skip_test_files"),
+        [("baseline", False, False), ("hybrid", True, False), ("hybrid src-only + llm pick", True, True)],
     )
-    def test_settings_per_variant(self, name: str, prefix: str, hybrid: bool, rerank: bool) -> None:
-        settings, use_reranker = variant_settings(name)
-        assert (settings.query_prefix, settings.hybrid, use_reranker) == (prefix, hybrid, rerank)
+    def test_settings_per_variant(self, name: str, hybrid: bool, skip_test_files: bool) -> None:
+        settings = variant_settings(name)
+        assert (settings.hybrid, settings.skip_test_files) == (hybrid, skip_test_files)
 
     def test_production_cutoff_matches_each_scoring(self) -> None:
         assert production_cutoff("baseline") == DEFAULT_RETRIEVAL_SETTINGS.threshold
         assert production_cutoff("hybrid") == DEFAULT_RETRIEVAL_SETTINGS.fused_threshold
-        assert production_cutoff("rerank") == DEFAULT_RETRIEVAL_SETTINGS.rerank_threshold
 
     def test_cut_at_drops_lower_scores_and_keeps_order(self) -> None:
         (r,) = cut_at([result((SQL,), (SQL, TESTS, OTHER))], 0.75)  # scores .9, .8, .7
@@ -172,35 +164,6 @@ class TestVariants:
     def test_a_single_variant_report_includes_the_cases(self) -> None:
         text, _ = report_variants({"baseline": [result((SQL,), (SQL,))]})
         assert "legend" in text
-
-
-@pytest.mark.anyio
-@pytest.mark.filterwarnings("ignore:Payload indexes have no effect")
-async def test_run_variants_makes_the_reranker_once_and_only_when_needed() -> None:
-    client = AsyncQdrantClient(":memory:")
-    index = DocIndex(client, KeywordEmbedder())
-    await index.ensure_collection()
-    await index.index_repo("o/r", "0" * 40, chunk_markdown("docs/security.md", "# Security\n\n## SQL\n\nUse SQL params.\n"))
-    made: list[object] = []
-
-    class Reranker:
-        def score(self, query: str, passages: Sequence[str]) -> list[float]:
-            return [0.5 for _ in passages]
-
-    def make() -> Reranker:
-        made.append(1)
-        return Reranker()
-
-    async def get_diff(case: EvalCase) -> str:
-        return "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,2 @@\n x = 1\n+cur.execute(sql)\n"
-
-    cases = [EvalCase("sql", (SQL,))]
-    await run_variants(index, "o/r", cases, get_diff, ["baseline", "hybrid"], make)
-    assert made == []
-    raw = await run_variants(index, "o/r", cases, get_diff, ["rerank", "prefix+rerank"], make)
-    await client.close()
-    assert made == [1]
-    assert raw["rerank"][0].scores == (0.5,)
 
 
 @pytest.mark.anyio
@@ -222,8 +185,8 @@ async def test_llm_pick_variants_choose_from_twenty_candidates() -> None:
 
     cases = [EvalCase("sql", (SQL,))]
     with pytest.raises(ValueError, match="needs a pick function"):
-        await run_variants(index, "o/r", cases, get_diff, ["hybrid + llm pick"], lambda: None)  # type: ignore[arg-type,return-value]
-    raw = await run_variants(index, "o/r", cases, get_diff, ["hybrid", "hybrid + llm pick"], lambda: None, pick)  # type: ignore[arg-type,return-value]
+        await run_variants(index, "o/r", cases, get_diff, ["hybrid + llm pick"])
+    raw = await run_variants(index, "o/r", cases, get_diff, ["hybrid", "hybrid + llm pick"], pick)
     await client.close()
     ((diff, headings),) = offered  # only the llm variant asked
     assert diff.startswith("diff --git a/a.py") and len(headings) == 2

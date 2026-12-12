@@ -24,7 +24,6 @@ from reviewer.rag.embedder import BgeEmbedder
 from reviewer.agent.doc_picker import pick_docs
 from reviewer.rag.evaluation import paced
 from reviewer.rag.evaluation import VARIANTS, EvalCase, load_cases, report_variants, run_variants
-from reviewer.rag.reranker import BgeReranker
 from reviewer.rag.index import DocIndex
 
 DEFAULT_TRUTH = PROJECT_ROOT / ".claude" / "evals" / "truth.toml"
@@ -51,7 +50,7 @@ async def evaluate(truth: Path, names: list[str]) -> tuple[str, dict]:
             assert case.diff_file is not None
             return case.diff_file.read_text(encoding="utf-8")
 
-        raw = await run_variants(index, EVAL_REPO, cases, read_diff, names, BgeReranker, pick=paced(pick_docs, PICK_INTERVAL))
+        raw = await run_variants(index, EVAL_REPO, cases, read_diff, names, pick=paced(pick_docs, PICK_INTERVAL))
     finally:
         await client.close()
 

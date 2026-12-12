@@ -28,19 +28,15 @@ from typing import Literal
 
 from reviewer.diff.filters import filter_files
 from reviewer.diff.parser import parse_diff
-from reviewer.rag.embedder import BGE_QUERY_INSTRUCTION
 from reviewer.rag.index import DocHit, DocIndex
-from reviewer.rag.reranker import Reranker
 from reviewer.rag.retrieve import DEFAULT_RETRIEVAL_SETTINGS, RetrievalSettings, find_docs, with_limit
 
 @dataclass(frozen=True, slots=True)
 class Variant:
     """One retrieval configuration the eval compares."""
 
-    scoring: str  # "dense" (cosine), "hybrid" (RRF of keyword + vector) or "rerank" (cross-encoder)
-    prefix: bool = False  # bge's query instruction before each vector query
+    scoring: Literal["dense", "hybrid"]  # cosine only, or RRF of keyword + vector
     skip_test_files: bool = False  # queries from source files only
-    path_in_query: Literal["both", "dense", "none"] = "both"
     llm_pick: bool = False  # retrieve PICK_CANDIDATES, then the model keeps those that apply
 
 
@@ -66,27 +62,20 @@ def paced(pick: PickFn, interval: float) -> PickFn:
 
 
 # The configurations the eval compares (no free parameter sweep).
+# Losing experiments (bge query prefix, path placement, a cross-encoder
+# reranker) were measured and removed; see the results kept with the truth file.
 VARIANTS: dict[str, Variant] = {
     "baseline": Variant("dense"),
-    "prefix": Variant("dense", prefix=True),
     "hybrid": Variant("hybrid"),
-    "prefix+hybrid": Variant("hybrid", prefix=True),
     "hybrid src-only": Variant("hybrid", skip_test_files=True),
-    "hybrid no-path": Variant("hybrid", path_in_query="none"),
-    "hybrid path-dense": Variant("hybrid", path_in_query="dense"),
-    "hybrid src-only no-path": Variant("hybrid", skip_test_files=True, path_in_query="none"),
-    "hybrid src-only path-dense": Variant("hybrid", skip_test_files=True, path_in_query="dense"),
-    "hybrid src-only + llm pick": Variant("hybrid", skip_test_files=True, llm_pick=True),
     "hybrid + llm pick": Variant("hybrid", llm_pick=True),
-    "rerank": Variant("rerank"),
-    "prefix+rerank": Variant("rerank", prefix=True),
+    "hybrid src-only + llm pick": Variant("hybrid", skip_test_files=True, llm_pick=True),  # production
 }
 # Cut-offs shown per scoring, to pick the production one from. Each scoring has
-# its own scale: cosine similarity, RRF score (at most 2/60 with k=60), reranker 0–1.
+# its own scale: cosine similarity, RRF score (at most 2/60 with k=60).
 CUTOFFS: dict[str, tuple[float, ...]] = {
     "dense": (0.6, 0.65, 0.7, 0.72, 0.74, 0.76, 0.78, 0.8),
     "hybrid": (0.0, 0.016, 0.02, 0.025, 0.028, 0.03, 0.032),
-    "rerank": (0.0, 0.02, 0.05, 0.1, 0.2, 0.5),
 }
 
 
@@ -170,45 +159,40 @@ async def run_cases(
     get_diff: Callable[[EvalCase], Awaitable[str]],
     *,
     limits: RetrievalSettings = DEFAULT_RETRIEVAL_SETTINGS,
-    reranker: Reranker | None = None,
     pick: PickFn | None = None,
 ) -> list[CaseResult]:
     """Retrieve for every case, as a review would: parse, drop skipped files, find docs
     (with `pick`: PICK_CANDIDATES of them, then let it choose, as the host does)."""
     results = []
     for case in cases:
-        kept, _ = filter_files(parse_diff(diff := await get_diff(case)))
+        kept, _ = filter_files(parse_diff(await get_diff(case)))
         if pick is None:
-            hits = await find_docs(index, repo, kept, limits=limits, reranker=reranker)
+            hits = await find_docs(index, repo, kept, limits=limits)
         else:
-            candidates = await find_docs(index, repo, kept, limits=with_limit(limits, PICK_CANDIDATES), reranker=reranker)
+            candidates = await find_docs(index, repo, kept, limits=with_limit(limits, PICK_CANDIDATES))
             reviewed = "".join(f.raw for f in kept)
             hits = await pick(reviewed, candidates) if reviewed.strip() else []
         results.append(CaseResult(case, tuple(h.heading_path for h in hits), tuple(h.score for h in hits)))
     return results
 
 
-def variant_settings(name: str, base: RetrievalSettings = DEFAULT_RETRIEVAL_SETTINGS) -> tuple[RetrievalSettings, bool]:
-    """(settings, use the reranker?) for a variant, with NO cut-off, so `cut_at`
-    can show any cut-off afterwards without running again."""
+def variant_settings(name: str, base: RetrievalSettings = DEFAULT_RETRIEVAL_SETTINGS) -> RetrievalSettings:
+    """The settings for a variant, with NO cut-off, so `cut_at` can show any
+    cut-off afterwards without running again."""
     variant = VARIANTS[name]
-    settings = replace(
+    return replace(
         base,
-        query_prefix=BGE_QUERY_INSTRUCTION if variant.prefix else "",
         hybrid=variant.scoring == "hybrid",
         skip_test_files=variant.skip_test_files,
-        path_in_query=variant.path_in_query,
         threshold=-1.0,  # cosine is never below -1
         fused_threshold=0.0,
-        rerank_threshold=0.0,
     )
-    return settings, variant.scoring == "rerank"
 
 
 def production_cutoff(name: str, base: RetrievalSettings = DEFAULT_RETRIEVAL_SETTINGS) -> float:
     """The cut-off the given settings would apply for this variant's scoring."""
     scoring = VARIANTS[name].scoring
-    return {"dense": base.threshold, "hybrid": base.fused_threshold, "rerank": base.rerank_threshold}[scoring]
+    return {"dense": base.threshold, "hybrid": base.fused_threshold}[scoring]
 
 
 def cut_at(results: list[CaseResult], threshold: float) -> list[CaseResult]:
@@ -311,16 +295,11 @@ async def run_variants(
     cases: list[EvalCase],
     get_diff: Callable[[EvalCase], Awaitable[str]],
     names: list[str],
-    make_reranker: Callable[[], Reranker],
     pick: PickFn | None = None,
 ) -> dict[str, list[CaseResult]]:
-    """Every case under every named variant. The reranker is made once, only if a variant needs it."""
-    reranker: Reranker | None = None
+    """Every case under every named variant (`pick` is needed by the llm pick variants)."""
     raw: dict[str, list[CaseResult]] = {}
     for name in names:
-        settings, use_reranker = variant_settings(name)
-        if use_reranker and reranker is None:
-            reranker = make_reranker()
         if VARIANTS[name].llm_pick and pick is None:
             raise ValueError(f"variant {name!r} needs a pick function")
         raw[name] = await run_cases(
@@ -328,8 +307,7 @@ async def run_variants(
             repo,
             cases,
             get_diff,
-            limits=settings,
-            reranker=reranker if use_reranker else None,
+            limits=variant_settings(name),
             pick=pick if VARIANTS[name].llm_pick else None,
         )
     return raw
