@@ -29,7 +29,7 @@ from reviewer.rag.embedder import BgeEmbedder
 from reviewer.rag.index import DocIndex
 from reviewer.rag.models import RepoDoc, RepoDocs
 from reviewer.rag.refresh import ensure_indexed
-from reviewer.rag.retrieve import find_docs
+from reviewer.rag.retrieve import DEFAULT_RETRIEVAL_SETTINGS, MAX_RESULTS, find_docs, with_limit
 
 logger = logging.getLogger(__name__)
 
@@ -57,10 +57,18 @@ async def open_docs_index() -> AsyncGenerator[DocIndex, None]:
         await client.close()
 
 
+MAX_DOC_LIMIT = 20
+DocLimit = Annotated[int, Field(ge=1, le=MAX_DOC_LIMIT, description="How many sections to return at most")]
+
+
 def register_docs_tools(mcp: MCPServer[AppContext]) -> None:
     @mcp.tool(annotations=UPDATES_INDEX)
-    async def find_repo_docs(repo: Repo, diff: DiffText, ctx: Context[AppContext]) -> RepoDocs:
-        """Sections of the repo's Markdown docs (default branch) relevant to this diff, best first."""
+    async def find_repo_docs(repo: Repo, diff: DiffText, ctx: Context[AppContext], limit: DocLimit = MAX_RESULTS) -> RepoDocs:
+        """Sections of the repo's Markdown docs (default branch) relevant to this diff, best first.
+
+        `limit` above the default asks for candidates for the host to choose from;
+        the character budget grows with it.
+        """
         app = ctx.request_context.lifespan_context
         if app.docs is None:
             return RepoDocs()
@@ -68,7 +76,7 @@ def register_docs_tools(mcp: MCPServer[AppContext]) -> None:
             files = parse_diff(diff)
             await app.docs.ensure_collection()
             await ensure_indexed(repo, gh=app.gh, index=app.docs, tmp_root=app.work_dir)
-            hits = await find_docs(app.docs, repo, files)
+            hits = await find_docs(app.docs, repo, files, limits=with_limit(DEFAULT_RETRIEVAL_SETTINGS, limit))
         except Exception:
             logger.exception("Repo docs unavailable for %s; reviewing without them", repo)
             return RepoDocs()

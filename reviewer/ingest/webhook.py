@@ -1,6 +1,8 @@
 from reviewer.ingest.signature import verify_github_signature
 from reviewer.config import settings
 from reviewer.ingest.events import PREvent
+from reviewer.agent.doc_picker import CANDIDATES as DOC_CANDIDATES
+from reviewer.agent.doc_picker import pick_docs
 from reviewer.agent.mcp_host import (
     PinnedArguments,
     ReviewOutcome,
@@ -105,8 +107,13 @@ async def process_pull_request(delivery_id: str, repo: str, pr_number: int, head
                 # The model may read files and run checks, always on this repo and commit.
                 pinned = PinnedArguments(repo=repo, pr_number=pr_number, head_sha=head_sha)
                 reviewed = "".join(file.raw for file in kept)
-                # The repo's own docs that relate to the change (never fails: no docs instead).
-                docs = await server.find_repo_docs(repo, reviewed) if len(reviewed) <= MAX_DIFF_CHARS else []
+                # The repo's own docs that relate to the change: search for candidates,
+                # then the model keeps those the change must follow (maybe none).
+                # Neither step fails the review: no docs, or the search order, instead.
+                docs = []
+                if len(reviewed) <= MAX_DIFF_CHARS:
+                    candidates = await server.find_repo_docs(repo, reviewed, limit=DOC_CANDIDATES)
+                    docs = await pick_docs(reviewed, candidates)
                 outcome = await review_with_tools(reviewed, pinned=pinned, server=server, docs=docs)
             else:
                 # Nothing left with text lines: only skipped files, renames or mode changes.

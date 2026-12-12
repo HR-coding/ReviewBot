@@ -146,10 +146,16 @@ class ReviewServer:
         result = await self._host_call("get_pr_diff", {"repo": repo, "pr_number": number})
         return _text(result)
 
-    async def find_repo_docs(self, repo: str, diff: str) -> list[RepoDoc]:
-        """The repo docs relevant to `diff`. Never fails the review: on any problem, no docs (logged)."""
+    async def find_repo_docs(self, repo: str, diff: str, *, limit: int | None = None) -> list[RepoDoc]:
+        """The repo docs relevant to `diff` (at most `limit`, else the server's default).
+
+        Never fails the review: on any problem, no docs (logged).
+        """
+        arguments: dict[str, Any] = {"repo": repo, "diff": diff}
+        if limit is not None:
+            arguments["limit"] = limit
         try:
-            result = await self._client.call_tool("find_repo_docs", {"repo": repo, "diff": diff})
+            result = await self._client.call_tool("find_repo_docs", arguments)
             if result.is_error:
                 logger.warning("find_repo_docs failed for %s: %s", repo, _text(result))
                 return []
