@@ -40,9 +40,6 @@ logger = logging.getLogger(__name__)
 # The only tools the model is offered. Everything else on the server is for the host.
 MODEL_TOOLS = ("get_file_content", "run_check")
 
-# Arguments fixed for the whole review: the model never sees or sets them.
-PINNED_ARGUMENTS = ("repo", "pr_number", "head_sha")
-
 MAX_ROUNDS = 8  # model turns that may call tools; then one last turn without tools
 MAX_RUN_CHECKS = 3  # tests that reach the sandbox (each may take minutes)
 MAX_TOOL_OUTPUT_CHARS = 60_000  # text sent back to the model per tool call

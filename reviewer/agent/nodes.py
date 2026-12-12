@@ -115,7 +115,7 @@ async def generate(
 ) -> types.GenerateContentResponse:
     """One Gemini call with our timeout and retries. Raises ReviewError on any API failure.
 
-    Shared by review_diff and the tool loop in mcp_host.py.
+    Shared by the review loop (mcp_host.py) and the doc picker (doc_picker.py).
     """
     api_key = settings.gemini_api_key.get_secret_value()
     if not api_key:
@@ -151,31 +151,3 @@ def response_text(response: types.GenerateContentResponse) -> str:
         reason = response.candidates[0].finish_reason if response.candidates else "no candidates"
         raise ReviewError(f"empty response from model (finish_reason={reason})")
     return text.strip()
-
-
-async def review_diff(diff: str) -> str:
-    """Review a unified diff with Gemini and return GitHub-ready Markdown.
-
-    Returns a message instead of calling the model when the diff is empty or
-    over MAX_DIFF_CHARS. Raises ReviewError on any API failure or empty answer,
-    so the caller can un-mark the delivery and let a redelivery retry it.
-    """
-    if not diff.strip():
-        return "Nothing to review: the diff is empty."
-
-    if len(diff) > MAX_DIFF_CHARS:
-        return (
-            f"Review skipped: the diff is {len(diff):,} characters, over the "
-            f"{MAX_DIFF_CHARS:,} limit. Split the PR into smaller ones to get a review."
-        )
-
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_PROMPT,
-        temperature=0.2,  # low: we want consistent findings, not creative writing
-        max_output_tokens=MAX_OUTPUT_TOKENS,
-        # We give the model no tools, so turn off automatic function calling
-        # (it also logs "AFC is enabled" on every call).
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-    )
-    response = await generate(wrap_diff(diff), config)
-    return response_text(response)
