@@ -8,7 +8,17 @@ from qdrant_client import AsyncQdrantClient
 from reviewer.diff.parser import FileDiff, parse_diff
 from reviewer.rag.chunker import chunk_markdown
 from reviewer.rag.index import DocHit, DocIndex
-from reviewer.rag.retrieve import RetrievalSettings, file_query, find_docs, rerank, select, symbols
+from reviewer.rag.retrieve import (
+    DEFAULT_RETRIEVAL_SETTINGS,
+    RetrievalSettings,
+    file_query,
+    find_docs,
+    is_test_path,
+    rerank,
+    select,
+    symbols,
+    with_limit,
+)
 from tests.rag_helpers import FakeEmbedder, KeywordEmbedder
 
 REPO = "octo-org/sample-repo"
@@ -147,7 +157,7 @@ class TestFindDocsDense:
             file_diff("app/db.py", ["cur.execute(sql_query)"]),
             file_diff("tests/test_db.py", ["def test_db():", "    assert run_pytest()"]),
         ]
-        found = await find_docs(index, REPO, files, limits=DENSE)
+        found = await find_docs(index, REPO, files, limits=RetrievalSettings(hybrid=False, skip_test_files=False))
         assert {h.heading_path for h in found} == {
             "docs/security.md > Security > SQL",
             "CONTRIBUTING.md > Contributing > Tests",
@@ -252,3 +262,73 @@ class TestRerank:
         reranker = ScriptedReranker({})
         assert await rerank(reranker, "q", [], threshold=0.0) == []
         assert reranker.calls == []
+
+
+@pytest.mark.parametrize(
+    ("path", "is_test"),
+    [
+        ("tests/test_db.py", True),
+        ("library/tests/helpers.py", True),
+        ("conftest.py", True),
+        ("test_api.py", True),
+        ("db_test.py", True),
+        ("cli/client_test.go", True),
+        ("web/tests/search.test.js", True),
+        ("src/app.spec.ts", True),
+        ("web/__tests__/a.js", True),
+        ("library/catalog.py", False),
+        ("docs/testing.md", False),
+        ("library/attestation.py", False),
+        ("latest/contest.py", False),
+    ],
+)
+def test_test_paths(path: str, is_test: bool) -> None:
+    assert is_test_path(path) is is_test
+
+
+def test_a_query_without_the_path() -> None:
+    query = file_query(file_diff("app/db.py", ["def run():", "    pass"]), include_path=False)
+    assert query == "Symbols: run\ndef run():\n    pass"
+    assert file_query(file_diff("app/db.py", ["x = 2"]), include_path=False) == "x = 2"
+
+
+def test_with_limit_grows_the_budget_with_the_count() -> None:
+    settings = with_limit(DEFAULT_RETRIEVAL_SETTINGS, 20)
+    assert (settings.max_results, settings.candidates_per_query, settings.max_chars) == (20, 20, 24_000)
+    assert with_limit(DEFAULT_RETRIEVAL_SETTINGS, 3).max_chars == DEFAULT_RETRIEVAL_SETTINGS.max_chars
+
+
+@pytest.mark.anyio
+@pytest.mark.filterwarnings("ignore:Payload indexes have no effect")
+class TestQueryChoices:
+    async def test_test_files_are_left_out_of_the_queries_when_asked(self, index: DocIndex) -> None:
+        embedder = index._embedder  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(embedder, KeywordEmbedder)
+        files = [file_diff("app/db.py", ["cur.execute(sql)"]), file_diff("tests/test_db.py", ["assert run()"])]
+        await find_docs(index, REPO, files, limits=RetrievalSettings(skip_test_files=True))
+        assert [q.split("\n")[0] for q in embedder.queries] == ["app/db.py"]
+
+    async def test_a_pr_with_only_tests_still_queries_them(self, index: DocIndex) -> None:
+        embedder = index._embedder  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(embedder, KeywordEmbedder)
+        await find_docs(index, REPO, [file_diff("tests/test_db.py", ["assert run()"])], limits=RetrievalSettings(skip_test_files=True))
+        assert [q.split("\n")[0] for q in embedder.queries] == ["tests/test_db.py"]
+
+    @pytest.mark.parametrize(("where", "dense_has_path"), [("both", True), ("dense", True), ("none", False)])
+    async def test_where_the_path_goes(self, index: DocIndex, where: str, dense_has_path: bool, monkeypatch) -> None:
+        embedder = index._embedder  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(embedder, KeywordEmbedder)
+        keyword_texts: list[str] = []
+        from reviewer.rag import sparse
+
+        original = sparse.query_vector
+
+        def record(text: str):
+            keyword_texts.append(text)
+            return original(text)
+
+        monkeypatch.setattr(sparse, "query_vector", record)
+        files = [file_diff("app/db.py", ["cur.execute(sql)"])]
+        await find_docs(index, REPO, files, limits=RetrievalSettings(path_in_query=where))  # type: ignore[arg-type]
+        assert embedder.queries[0].startswith("app/db.py") is dense_has_path
+        assert keyword_texts[0].startswith("app/db.py") is (where == "both")
