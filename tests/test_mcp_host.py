@@ -377,6 +377,10 @@ class TestRepoDocs:
         assert await server.find_repo_docs("../etc", DIFF) == []
         assert "find_repo_docs failed" in caplog.text
 
+    async def test_a_limit_out_of_range_is_a_tool_error_and_still_no_docs(self, server, caplog):
+        assert await server.find_repo_docs("owner/name", DIFF, limit=99) == []
+        assert "find_repo_docs failed" in caplog.text
+
 
 class TestWrapDocs:
     def test_a_doc_cannot_close_its_block_early(self):

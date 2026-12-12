@@ -148,14 +148,16 @@ class FakeReviewServer:
         self.comments_posted: list[tuple[str, int, str]] = []
         self.docs_to_return: list[RepoDoc] = []
         self.docs_requested: list[tuple[str, str]] = []  # (repo, diff)
+        self.docs_limits: list[int | None] = []
 
     async def get_pr_diff(self, repo: str, number: int) -> str:
         if self.error_to_raise is not None:
             raise self.error_to_raise
         return self.diff_to_return
 
-    async def find_repo_docs(self, repo: str, diff: str) -> list[RepoDoc]:
+    async def find_repo_docs(self, repo: str, diff: str, *, limit: int | None = None) -> list[RepoDoc]:
         self.docs_requested.append((repo, diff))
+        self.docs_limits.append(limit)
         return list(self.docs_to_return)
 
     async def post_review_comment(self, repo: str, number: int, body: str) -> str:
@@ -191,6 +193,15 @@ class FakeReview:
         self.diffs_reviewed: list[str] = []
         self.pinned: list[PinnedArguments] = []
         self.docs: list[list[RepoDoc] | None] = []
+        # Stand-in for the model choosing docs: keeps the candidates whose path is here (None = all).
+        self.docs_to_pick: set[str] | None = None
+        self.docs_offered: list[list[RepoDoc]] = []
+
+    async def pick_docs(self, diff: str, candidates: list[RepoDoc]) -> list[RepoDoc]:
+        self.docs_offered.append(list(candidates))
+        if self.docs_to_pick is None:
+            return list(candidates)
+        return [c for c in candidates if c.path in self.docs_to_pick]
 
     async def __call__(
         self, diff: str, *, pinned: PinnedArguments, server: object, docs: list[RepoDoc] | None = None
@@ -212,4 +223,5 @@ def fake_review(monkeypatch) -> FakeReview:
     """
     fake = FakeReview()
     monkeypatch.setattr(webhook, "review_with_tools", fake)
+    monkeypatch.setattr(webhook, "pick_docs", fake.pick_docs)
     return fake

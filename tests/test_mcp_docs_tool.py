@@ -94,8 +94,8 @@ def server(github: FakeGitHub, tmp_path: Path, docs: FakeDocs | None):
     )
 
 
-async def find(client: Client, diff: str = SQL_DIFF, repo: str = REPO) -> RepoDocs:
-    result = await client.call_tool("find_repo_docs", {"repo": repo, "diff": diff})
+async def find(client: Client, diff: str = SQL_DIFF, repo: str = REPO, **extra: int) -> RepoDocs:
+    result = await client.call_tool("find_repo_docs", {"repo": repo, "diff": diff, **extra})
     assert not result.is_error, result
     return RepoDocs.model_validate(result.structured_content)
 
@@ -157,3 +157,12 @@ async def test_the_host_receives_the_docs_as_models(github: FakeGitHub, tmp_path
     async with Client(server(github, tmp_path, FakeDocs())) as client:
         docs = await ReviewServer(client).find_repo_docs(REPO, SQL_DIFF)
     assert (docs[0].path, docs[0].heading_path) == ("docs/security.md", "docs/security.md > Security > SQL")
+
+
+async def test_limit_caps_the_sections_returned(github: FakeGitHub, tmp_path: Path) -> None:
+    async with Client(server(github, tmp_path, FakeDocs())) as client:
+        assert len((await find(client, limit=1)).docs) == 1
+        assert len((await find(client, limit=20)).docs) == len(DOCS)  # every section there is
+        for bad in (0, 21):
+            result = await client.call_tool("find_repo_docs", {"repo": REPO, "diff": SQL_DIFF, "limit": bad})
+            assert result.is_error

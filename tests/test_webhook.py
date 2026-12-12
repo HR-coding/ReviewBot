@@ -350,11 +350,25 @@ class TestPostedComment:
 
         post_webhook("pull_request", opened, delivery="delivery-31")
 
-        # Asked for the same diff the model reviews, for the event's repo.
+        # Asked for candidates for the same diff the model reviews, for the event's repo.
         assert fake_server.docs_requested == [(payload["repository"]["full_name"], fake_server.diff_to_return)]
+        assert fake_server.docs_limits == [20]
+        assert fake_review.docs_offered == [[doc]]
         assert fake_review.docs == [[doc]]
         (_, _, body), = fake_server.comments_posted
         assert "docs/a.md" not in body  # the comment never lists the docs
+
+    def test_only_the_docs_the_model_picks_go_to_the_review(self, post_webhook, opened, fake_server, fake_review):
+        docs = [
+            RepoDoc(path=f"docs/{n}.md", heading_path=f"docs/{n}.md > {n}", start_line=1, end_line=3, text="## x", score=0.03)
+            for n in ("a", "b", "c")
+        ]
+        fake_server.docs_to_return = docs
+        fake_review.docs_to_pick = {"docs/b.md"}
+
+        post_webhook("pull_request", opened, delivery="delivery-34")
+
+        assert fake_review.docs == [[docs[1]]]
 
     def test_no_docs_are_looked_up_when_nothing_is_reviewed(self, post_webhook, opened, fake_server, fake_review):
         fake_server.diff_to_return = (DIFFS_DIR / "06_binary.diff").read_bytes().decode("utf-8")
