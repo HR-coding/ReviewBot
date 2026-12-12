@@ -180,19 +180,24 @@ class DocIndex:
         score_threshold: float | None,
         query_prefix: str = "",
         hybrid: bool = False,
+        keyword_queries: Sequence[str] | None = None,
     ) -> list[list[DocHit]]:
         """For each query, `repo`'s best chunks (at most `limit`), scoring at least `score_threshold` if given.
 
         Dense: cosine similarity of `query_prefix + query`. Hybrid: the dense and
         the keyword (BM25) rankings, `limit` candidates each, fused with RRF; the
         score is then the fused score (a different scale from cosine). The prefix
-        is for the embedding model only: the keyword side reads the bare query.
+        is for the embedding model only: the keyword side reads the bare query,
+        or `keyword_queries` (one per query) when given.
         """
         if not queries:
             return []
         vectors = await asyncio.to_thread(lambda: [self._embedder.embed_query(query_prefix + q) for q in queries])
         only_this_repo = models.Filter(must=[_match("repo", repo), _match("kind", KIND_CHUNK)])
         if hybrid:
+            keyword_texts = list(queries if keyword_queries is None else keyword_queries)
+            if len(keyword_texts) != len(queries):
+                raise ValueError("keyword_queries needs one text per query")
             requests = [
                 models.QueryRequest(
                     prefetch=[
@@ -206,7 +211,7 @@ class DocIndex:
                     score_threshold=score_threshold,
                     with_payload=True,
                 )
-                for query, vector in zip(queries, vectors, strict=True)
+                for query, vector in zip(keyword_texts, vectors, strict=True)
             ]
         else:
             requests = [

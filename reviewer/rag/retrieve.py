@@ -18,6 +18,8 @@ docs say nothing about SQL should bring nothing into the prompt.
 import asyncio
 import re
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
+from typing import Literal
 
 from reviewer.diff.parser import FileDiff
 from reviewer.rag.index import DocHit, DocIndex
@@ -59,9 +61,27 @@ class RetrievalSettings:
     fused_threshold: float = DEFAULT_FUSED_THRESHOLD  # cut-off on the RRF score, used when hybrid
     rerank_candidates: int = RERANK_CANDIDATES  # vector hits per query the reranker re-scores
     rerank_threshold: float = DEFAULT_RERANK_THRESHOLD  # reranker cut-off (its own scale, 0–1)
+    # Build queries from source files only (test files are still reviewed); a PR
+    # that only touches tests queries its tests. Test-file queries mostly found
+    # testing docs whatever the change was (better on the eval).
+    skip_test_files: bool = True
+    # Where the file path goes: both searches, the vector search only, or neither.
+    # Paths match the README/layout sections that list them.
+    path_in_query: Literal["both", "dense", "none"] = "both"
 
 
 DEFAULT_RETRIEVAL_SETTINGS = RetrievalSettings()
+
+
+def with_limit(settings: RetrievalSettings, limit: int) -> RetrievalSettings:
+    """`settings` returning up to `limit` sections, with a character budget to match
+    (more than the default limit means candidates for someone else to choose from)."""
+    return replace(
+        settings,
+        max_results=limit,
+        candidates_per_query=max(settings.candidates_per_query, limit),
+        max_chars=max(settings.max_chars, settings.max_chars * limit // settings.max_results),
+    )
 
 
 def symbols(file: FileDiff) -> list[str]:
@@ -76,19 +96,35 @@ def symbols(file: FileDiff) -> list[str]:
     return list(found)
 
 
-def file_query(file: FileDiff, *, max_chars: int = MAX_QUERY_CHARS) -> str | None:
+TEST_DIRS = frozenset({"test", "tests", "__tests__", "spec", "specs"})
+
+
+def is_test_path(path: str) -> bool:
+    """Test code by the usual conventions: a test directory or a test file name."""
+    p = PurePosixPath(path)
+    name = p.name
+    return (
+        any(part in TEST_DIRS for part in p.parts[:-1])
+        or name == "conftest.py"
+        or (name.startswith("test_") and name.endswith(".py"))
+        or name.endswith(("_test.py", "_test.go"))
+        or any(f".{kind}." in name for kind in ("test", "spec"))
+    )
+
+
+def file_query(file: FileDiff, *, max_chars: int = MAX_QUERY_CHARS, include_path: bool = True) -> str | None:
     """The search text for one changed file, or None if nothing was added."""
     added = [line.content for hunk in file.hunks for line in hunk.lines if line.kind == "add" and line.content.strip()]
     if not added:
         return None
-    head = [file.path]
+    head = [file.path] if include_path else []
     if names := symbols(file):
         head.append("Symbols: " + ", ".join(names))
     query = "\n".join(head)
     for line in added:
         if len(query) + 1 + len(line) > max_chars:
             break
-        query += "\n" + line
+        query = f"{query}\n{line}" if query else line
     return query[:max_chars]  # only bites if the path and symbols alone are too long
 
 
@@ -107,8 +143,14 @@ async def find_docs(
     cut), re-scored by the reranker against that query and cut at `rerank_threshold`.
     Either way the per-query results are then merged and capped by `select`.
     """
-    queries = [query for file in files if (query := file_query(file)) is not None]
-    common = {"query_prefix": limits.query_prefix, "hybrid": limits.hybrid}
+    queried = [f for f in files if file_query(f) is not None]
+    if limits.skip_test_files:
+        queried = [f for f in queried if not is_test_path(f.path)] or queried
+    queries = [q for f in queried if (q := file_query(f, include_path=limits.path_in_query != "none")) is not None]
+    keyword_queries = None
+    if limits.path_in_query == "dense":
+        keyword_queries = [q for f in queried if (q := file_query(f, include_path=False)) is not None]
+    common = {"query_prefix": limits.query_prefix, "hybrid": limits.hybrid, "keyword_queries": keyword_queries}
     if reranker is None:
         threshold = limits.fused_threshold if limits.hybrid else limits.threshold
         results = await index.search(
