@@ -16,6 +16,7 @@ from reviewer.rag.evaluation import (
     cut_at,
     format_report,
     load_cases,
+    paced,
     production_cutoff,
     report_variants,
     run_cases,
@@ -200,3 +201,50 @@ async def test_run_variants_makes_the_reranker_once_and_only_when_needed() -> No
     await client.close()
     assert made == [1]
     assert raw["rerank"][0].scores == (0.5,)
+
+
+@pytest.mark.anyio
+@pytest.mark.filterwarnings("ignore:Payload indexes have no effect")
+async def test_llm_pick_variants_choose_from_twenty_candidates() -> None:
+    client = AsyncQdrantClient(":memory:")
+    index = DocIndex(client, KeywordEmbedder())
+    await index.ensure_collection()
+    text = "# Security\n\n## SQL\n\nUse SQL params.\n\n## Logs\n\nLog once.\n"
+    await index.index_repo("o/r", "0" * 40, chunk_markdown("docs/security.md", text))
+    offered: list[tuple[str, list[str]]] = []
+
+    async def pick(diff: str, candidates: list) -> list:
+        offered.append((diff, [c.heading_path for c in candidates]))
+        return candidates[-1:]
+
+    async def get_diff(case: EvalCase) -> str:
+        return "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,2 @@\n x = 1\n+cur.execute(sql)\n"
+
+    cases = [EvalCase("sql", (SQL,))]
+    with pytest.raises(ValueError, match="needs a pick function"):
+        await run_variants(index, "o/r", cases, get_diff, ["hybrid + llm pick"], lambda: None)  # type: ignore[arg-type,return-value]
+    raw = await run_variants(index, "o/r", cases, get_diff, ["hybrid", "hybrid + llm pick"], lambda: None, pick)  # type: ignore[arg-type,return-value]
+    await client.close()
+    ((diff, headings),) = offered  # only the llm variant asked
+    assert diff.startswith("diff --git a/a.py") and len(headings) == 2
+    assert raw["hybrid + llm pick"][0].retrieved == (headings[-1],)
+
+
+@pytest.mark.anyio
+async def test_paced_spaces_the_calls(monkeypatch) -> None:
+    import asyncio
+
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    async def pick(diff: str, candidates: list) -> list:
+        return candidates
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    paced_pick = paced(pick, 5.0)
+    assert await paced_pick("d", []) == []
+    await paced_pick("d", [])
+    (wait,) = slept  # the second call waited for the rest of the interval
+    assert 4.0 < wait <= 5.0
