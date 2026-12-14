@@ -33,6 +33,7 @@ from reviewer.agent.mcp_host import (
 from reviewer.agent.nodes import ReviewError
 from reviewer.agent.schemas import OpenFinding, ReviewResult
 from reviewer.github import GitHubClient
+from reviewer.github.client import Comparison
 from reviewer.mcp_server.server import create_server
 from reviewer.rag.models import RepoDoc
 from reviewer.sandbox.data_models import CheckResult, Failure
@@ -82,6 +83,8 @@ class FakeGitHub:
         self.requests: list[httpx.Request] = []
         self.reviews: list[dict[str, Any]] = []  # reviews posted, as GitHub would list them
         self.compare_status = "ahead"
+        self.compare_commits: list[dict[str, Any]] = [{"parents": [{"sha": "a"}]}]  # one plain commit
+        self.compare_total: int | None = None  # total_commits, if more than listed
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -91,7 +94,10 @@ class FakeGitHub:
                 return httpx.Response(404, json={"message": "Not Found"})
             if request.headers["accept"] == "application/vnd.github.diff":
                 return httpx.Response(200, text=DIFF)
-            return httpx.Response(200, json={"status": self.compare_status})
+            total = self.compare_total or len(self.compare_commits)
+            return httpx.Response(
+                200, json={"status": self.compare_status, "total_commits": total, "commits": self.compare_commits}
+            )
         if path == "/repos/owner/name/pulls/7/reviews":
             if request.method == "GET":
                 return httpx.Response(200, json=self.reviews)
@@ -383,8 +389,16 @@ class TestHostCalls:
 
     async def test_compare_returns_how_the_commits_relate_and_the_diff(self, server, github):
         github.compare_status = "diverged"
-        assert await server.get_compare_diff("owner/name", "a" * 40, SHA) == ("diverged", DIFF)
+        assert await server.get_compare_diff("owner/name", "a" * 40, SHA) == Comparison("diverged", False, DIFF)
         assert github.requests[-1].url.path == f"/repos/owner/name/compare/{'a' * 40}...{SHA}"
+
+    async def test_compare_sees_a_merge_commit(self, server, github):
+        github.compare_commits.append({"parents": [{"sha": "a"}, {"sha": "b"}]})  # e.g. main merged in
+        assert (await server.get_compare_diff("owner/name", "a" * 40, SHA)).includes_merge
+
+    async def test_compare_with_more_commits_than_listed_counts_as_a_merge(self, server, github):
+        github.compare_total = 300  # GitHub lists only some: a merge could be among the rest
+        assert (await server.get_compare_diff("owner/name", "a" * 40, SHA)).includes_merge
 
     async def test_compare_with_a_commit_github_no_longer_has_raises(self, server):
         with pytest.raises(ServerToolError, match="get_compare_diff failed"):

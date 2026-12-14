@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from reviewer.agent import graph
 from reviewer.agent.schemas import ReviewResult
+from reviewer.github.client import Comparison
 from reviewer.ingest import webhook
 from reviewer.agent.nodes import ReviewError
 from reviewer.agent.mcp_host import CheckRecord, PinnedArguments, ServerToolError
@@ -571,7 +572,7 @@ class TestMemory:
         first_sha = json.loads(opened)["pull_request"]["head"]["sha"]
         post_webhook("pull_request", opened, delivery="delivery-50")
         new_code = "diff --git a/new.py b/new.py\n--- a/new.py\n+++ b/new.py\n@@ -1 +1 @@\n-a = 1\n+a = 2\n"
-        fake_server.compare_to_return = ("ahead", new_code)
+        fake_server.compare_to_return = Comparison("ahead", False, new_code)
         fake_review.results_to_return = [ReviewResult(findings=[])]
 
         post_webhook("pull_request", pushed(opened, SECOND), delivery="delivery-51")
@@ -586,7 +587,7 @@ class TestMemory:
         self, post_webhook, opened, fake_server, fake_review
     ):
         post_webhook("pull_request", opened, delivery="delivery-52")
-        fake_server.compare_to_return = ("ahead", fake_server.diff_to_return)
+        fake_server.compare_to_return = Comparison("ahead", False, fake_server.diff_to_return)
         fake_review.results_to_return = [ReviewResult(findings=[], fixed_previous=[1])]
 
         post_webhook("pull_request", pushed(opened, SECOND), delivery="delivery-53")
@@ -600,7 +601,7 @@ class TestMemory:
 
     def test_an_unfixed_finding_stays_open_and_is_not_reported_again(self, post_webhook, opened, fake_server, fake_review):
         post_webhook("pull_request", opened, delivery="delivery-54")
-        fake_server.compare_to_return = ("ahead", fake_server.diff_to_return)
+        fake_server.compare_to_return = Comparison("ahead", False, fake_server.diff_to_return)
         # The model repeats it, is told not to, then leaves it out.
         fake_review.results_to_return = [ReviewResult(findings=[a_finding()]), ReviewResult(findings=[])]
 
@@ -614,7 +615,7 @@ class TestMemory:
 
     def test_new_findings_get_new_ids(self, post_webhook, opened, fake_server, fake_review):
         post_webhook("pull_request", opened, delivery="delivery-57")
-        fake_server.compare_to_return = ("ahead", fake_server.diff_to_return)
+        fake_server.compare_to_return = Comparison("ahead", False, fake_server.diff_to_return)
         fake_review.results_to_return = [ReviewResult(findings=[a_finding(line=3, title="Second")])]
         post_webhook("pull_request", pushed(opened, SECOND), delivery="delivery-58")
         fake_review.results_to_return = [ReviewResult(findings=[])]
@@ -625,8 +626,15 @@ class TestMemory:
             (1, "FAKE FINDING", 1000), (2, "Second", 2000)
         ]
 
-    @pytest.mark.parametrize("compare", [("diverged", "x"), ServerToolError("get_compare_diff failed: 404")])
-    def test_after_a_force_push_the_whole_pr_is_reviewed(self, post_webhook, opened, fake_server, fake_review, compare):
+    @pytest.mark.parametrize(
+        "compare",
+        [
+            Comparison("diverged", False, "x"),  # a force-push
+            ServerToolError("get_compare_diff failed: 404"),  # the last reviewed commit is gone
+            Comparison("ahead", True, "main's changes too"),  # main merged into the branch
+        ],
+    )
+    def test_the_whole_pr_is_reviewed_when_the_new_commits_cant_be(self, post_webhook, opened, fake_server, fake_review, compare):
         post_webhook("pull_request", opened, delivery="delivery-60")
         fake_server.compare_to_return = compare
 
@@ -639,7 +647,7 @@ class TestMemory:
     def test_a_failed_review_changes_no_memory(self, post_webhook, opened, fake_server, fake_review):
         first_sha = json.loads(opened)["pull_request"]["head"]["sha"]
         post_webhook("pull_request", opened, delivery="delivery-62")
-        fake_server.compare_to_return = ("ahead", fake_server.diff_to_return)
+        fake_server.compare_to_return = Comparison("ahead", False, fake_server.diff_to_return)
         fake_review.error_to_raise = ReviewError("rate limited", status_code=429)
         post_webhook("pull_request", pushed(opened, SECOND), delivery="delivery-63")
         fake_review.error_to_raise = None

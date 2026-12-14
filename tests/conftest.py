@@ -22,6 +22,7 @@ from reviewer.agent import graph  # noqa: E402
 from reviewer.agent.mcp_host import CheckRecord, PinnedArguments, ReviewOutcome  # noqa: E402
 from reviewer.agent.memory import open_memory  # noqa: E402
 from reviewer.agent.schemas import Finding, OpenFinding, ReviewResult  # noqa: E402
+from reviewer.github.client import Comparison  # noqa: E402
 from reviewer.ingest import webhook  # noqa: E402
 from reviewer.rag.models import RepoDoc  # noqa: E402
 
@@ -153,8 +154,8 @@ class FakeReviewServer:
         self.docs_to_return: list[RepoDoc] = []
         self.docs_requested: list[tuple[str, str]] = []  # (repo, diff)
         self.docs_limits: list[int | None] = []
-        # base...head: (status, diff), or an exception to raise (e.g. the base commit is gone).
-        self.compare_to_return: tuple[str, str] | Exception = ("ahead", "")
+        # base...head, or an exception to raise (e.g. the base commit is gone).
+        self.compare_to_return: Comparison | Exception = Comparison("ahead", False, "")
         self.compared: list[tuple[str, str]] = []
         self.pr_diffs_fetched = 0
 
@@ -164,7 +165,7 @@ class FakeReviewServer:
         self.pr_diffs_fetched += 1
         return self.diff_to_return
 
-    async def get_compare_diff(self, repo: str, base_sha: str, head_sha: str) -> tuple[str, str]:
+    async def get_compare_diff(self, repo: str, base_sha: str, head_sha: str) -> Comparison:
         self.compared.append((base_sha, head_sha))
         if isinstance(self.compare_to_return, Exception):
             raise self.compare_to_return
