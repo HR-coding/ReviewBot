@@ -7,7 +7,8 @@
                               post ──> remember ──> END
 
 fetch_diff   only the commits pushed since the last review (compare API), or the
-             whole PR the first time, after a force-push, or if GitHub can't compare
+             whole PR the first time, after a force-push, if GitHub can't compare,
+             or if a pushed commit merges another branch in (its changes aren't the PR's)
 find_docs    repo doc candidates, then the model picks those that apply
 review       the tool loop; on a retry, the same conversation is asked to correct
 validate     host checks against the diff (validator.py)
@@ -54,14 +55,16 @@ async def fetch_diff(state: ReviewState, runtime: Runtime[RunContext]) -> Update
     diff: str | None = None
     if last:
         try:
-            status, compared = await ctx.server.get_compare_diff(repo, last, head)
+            compared = await ctx.server.get_compare_diff(repo, last, head)
         except ServerToolError as err:
             logger.info("Can't compare %s...%s (%s); reviewing the whole PR", last[:7], head[:7], err)
         else:
-            if status == "ahead":
-                diff, ctx.since_sha = compared, last
+            if compared.status != "ahead":
+                logger.info("%s...%s is %r (history rewritten?); reviewing the whole PR", last[:7], head[:7], compared.status)
+            elif compared.includes_merge:
+                logger.info("%s...%s merges another branch in; reviewing the whole PR", last[:7], head[:7])
             else:
-                logger.info("%s...%s is %r (history rewritten?); reviewing the whole PR", last[:7], head[:7], status)
+                diff, ctx.since_sha = compared.diff, last
     if diff is None:
         diff = await ctx.server.get_pr_diff(repo, pr)
 

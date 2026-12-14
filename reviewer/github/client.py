@@ -56,6 +56,15 @@ class ReviewCommentDraft:
 
 
 @dataclass(frozen=True, slots=True)
+class Comparison:
+    """GitHub's compare of base...head."""
+
+    status: str  # "ahead" (head builds on base), "identical", "behind" or "diverged" (history rewritten)
+    includes_merge: bool  # a commit after base merges another branch in (e.g. main)
+    diff: str
+
+
+@dataclass(frozen=True, slots=True)
 class PostedReview:
     id: int
     html_url: str
@@ -292,18 +301,21 @@ class GitHubClient:
     # Reviews (inline comments live in the pulls API)
     # ------------------------------------------------------------------
 
-    async def compare_diff(self, repo: str, base: str, head: str) -> tuple[str, str]:
-        """(status, diff) of `base...head`: what the commits after `base` changed.
+    async def compare(self, repo: str, base: str, head: str) -> Comparison:
+        """How `head` relates to `base`, and what the commits after `base` changed.
 
-        status is GitHub's: "ahead" (head builds on base), "identical", "behind"
-        or "diverged" (history was rewritten). A 404 (base no longer exists, e.g.
-        after a force-push and garbage collection) raises GitHubAPIError.
+        A 404 (base no longer exists, e.g. after a force-push and garbage
+        collection) raises GitHubAPIError. `includes_merge` is also True when
+        there are more commits than one page lists, so a merge can't be missed.
         """
         url = f"/repos/{repo}/compare/{base}...{head}"
-        info = await self._request("GET", url, headers=ACCEPT_JSON, params={"per_page": 1})
-        status = str(info.json().get("status", ""))
+        info = (await self._request("GET", url, headers=ACCEPT_JSON, params={"per_page": 100})).json()
+        commits = info.get("commits") or []
+        includes_merge = int(info.get("total_commits", len(commits))) > len(commits) or any(
+            len(commit.get("parents") or []) > 1 for commit in commits
+        )
         diff = await self._request("GET", url, headers=ACCEPT_DIFF)
-        return status, diff.text
+        return Comparison(status=str(info.get("status", "")), includes_merge=includes_merge, diff=diff.text)
 
     async def create_review(
         self, repo: str, number: int, *, commit_id: str, body: str, comments: list[ReviewCommentDraft]

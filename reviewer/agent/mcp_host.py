@@ -44,6 +44,7 @@ from reviewer.agent.nodes import (
     wrap_diff,
 )
 from reviewer.agent.schemas import OpenFinding, ReviewResult
+from reviewer.github.client import Comparison
 from reviewer.config import settings
 from reviewer.rag.models import RepoDoc, RepoDocs
 from reviewer.sandbox.data_models import CheckResult
@@ -211,11 +212,15 @@ class ReviewServer:
         )
         return str((result.structured_content or {}).get("url", ""))
 
-    async def get_compare_diff(self, repo: str, base_sha: str, head_sha: str) -> tuple[str, str]:
-        """(status, diff) of base_sha...head_sha. ServerToolError if GitHub can't compare them (e.g. base gone)."""
+    async def get_compare_diff(self, repo: str, base_sha: str, head_sha: str) -> Comparison:
+        """base_sha...head_sha. ServerToolError if GitHub can't compare them (e.g. base gone)."""
         result = await self._host_call("get_compare_diff", {"repo": repo, "base_sha": base_sha, "head_sha": head_sha})
         data = result.structured_content or {}
-        return str(data.get("status", "")), str(data.get("diff", ""))
+        return Comparison(
+            status=str(data.get("status", "")),
+            includes_merge=bool(data.get("includes_merge", True)),
+            diff=str(data.get("diff", "")),
+        )
 
     async def post_review_comment(self, repo: str, number: int, body: str) -> str:
         """Post (or replace) the bot's review comment. Returns its URL.

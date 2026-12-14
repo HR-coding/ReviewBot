@@ -65,9 +65,11 @@ class PostedReviewResult(BaseModel):
 
 
 class CompareDiff(BaseModel):
-    """GitHub's comparison status ("ahead", "identical", "behind", "diverged") and the diff."""
+    """GitHub's comparison status ("ahead", "identical", "behind", "diverged"), whether a commit
+    after base is a merge, and the diff."""
 
     status: str
+    includes_merge: bool
     diff: str
 
 
@@ -168,10 +170,10 @@ def register_review_tools(mcp: MCPServer[AppContext]) -> None:
         """The diff of the commits after base_sha up to head_sha, and how the two relate. Host only."""
         gh = ctx.request_context.lifespan_context.gh
         try:
-            status, diff = await gh.compare_diff(repo, base_sha, head_sha)
+            comparison = await gh.compare(repo, base_sha, head_sha)
         except GitHubAPIError as err:
             raise ToolError(f"could not compare {base_sha[:7]}...{head_sha[:7]} in {repo}: {err}") from err
-        return CompareDiff(status=status, diff=diff)
+        return CompareDiff(status=comparison.status, includes_merge=comparison.includes_merge, diff=comparison.diff)
 
 
 def decode_text(data: bytes, path: str) -> str:
