@@ -8,7 +8,7 @@ Import from here (`from reviewer.github import GitHubClient`); the submodules ar
 - `validation.py`: `is_valid_repo` / `is_valid_sha` / `is_valid_repo_path`.
 """
 
-from reviewer.github.client import COMMENT_MARKER, MAX_COMMENT_PAGES, GitHubClient
+from reviewer.github.client import MAX_COMMENT_PAGES, REVIEW_MARKER, GitHubClient
 from reviewer.github.errors import (
     FileNotFoundInRepoError,
     FileTooLargeError,
@@ -19,8 +19,8 @@ from reviewer.github.errors import (
 from reviewer.github.validation import is_valid_repo, is_valid_repo_path, is_valid_sha
 
 __all__ = [
-    "COMMENT_MARKER",
     "MAX_COMMENT_PAGES",
+    "REVIEW_MARKER",
     "FileNotFoundInRepoError",
     "FileTooLargeError",
     "GitHubAPIError",

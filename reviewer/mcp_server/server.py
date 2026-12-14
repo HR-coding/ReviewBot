@@ -18,8 +18,8 @@ To use the MCP Inspector: `npx @modelcontextprotocol/inspector`, transport
 The pieces:
 - `context.py`: `AppContext` (shared by every call) and the startup/shutdown lifespan.
 - `arguments.py`: validated argument types (`Repo`, `Sha`, `RepoPath`, ...).
-- `github_tools.py`: `get_pr_diff`, `get_file_content`, `post_review_comment`, and the
-  host's `post_review`, `reply_to_review_comment`, `get_compare_diff`.
+- `github_tools.py`: `get_pr_diff`, `get_file_content`, and the host's
+  `post_review`, `reply_to_review_comment`, `get_compare_diff`.
 - `sandbox_tools.py`: `run_check`.
 - `docs_tools.py`: `find_repo_docs`.
 - `workspaces.py`: `WorkspaceCache`, prepared source + dependencies per commit.

@@ -37,11 +37,10 @@ ACCEPT_JSON = {"Accept": "application/vnd.github+json"}
 ACCEPT_DIFF = {"Accept": "application/vnd.github.diff"}
 ACCEPT_SHA = {"Accept": "application/vnd.github.sha"}
 
-# Hidden marker (invisible once GitHub renders the Markdown) that identifies the
-# bot's review comment, so a later push updates it instead of adding another.
-COMMENT_MARKER = "<!-- pr-reviewer -->"
-# A review's body starts with REVIEW_MARKER + head sha + " -->"; each inline comment
-# ends with "<!-- pr-reviewer:finding N -->", N its index in the posted review.
+# Hidden markers (invisible once GitHub renders the Markdown). A review's body
+# starts with REVIEW_MARKER + head sha + " -->", so a retried post finds the bot's
+# review of that commit; each inline comment ends with "<!-- pr-reviewer:finding N -->",
+# N its index in the posted review.
 REVIEW_MARKER = "<!-- pr-reviewer:review "
 _FINDING_MARKER = re.compile(r"<!-- pr-reviewer:finding (\d+) -->")
 
@@ -79,8 +78,8 @@ def _marker_index(body: str) -> int | None:
     match = _FINDING_MARKER.search(body)
     return int(match.group(1)) if match else None
 
-# Upper bound on comment pages to scan (100 comments each) when looking for the
-# bot's own comment, so a huge thread can't keep the task paging forever.
+# Upper bound on pages to list (100 items each) when looking for the bot's own
+# review or its comments, so a huge PR can't keep the task paging forever.
 MAX_COMMENT_PAGES = 10
 
 
@@ -366,6 +365,15 @@ class GitHubClient:
         )
         return response.json()["html_url"]
 
+    async def _get_login(self) -> str:
+        """The login the token acts as (with a PAT, that's you; with an App, `name[bot]`)."""
+        if self._login is None:
+            response = await self._request("GET", "/user", headers=ACCEPT_JSON)
+            login: str = response.json()["login"]
+            self._login = login
+            return login
+        return self._login
+
     async def _find_review(self, repo: str, number: int, commit_id: str) -> dict | None:
         login = await self._get_login()
         marker = f"{REVIEW_MARKER}{commit_id} -->"
@@ -392,66 +400,6 @@ class GitHubClient:
             if url is not None:
                 logger.warning("stopped listing %s after %d pages", first_url, MAX_COMMENT_PAGES)
         return items
-
-    # ------------------------------------------------------------------
-    # Comments (a PR's conversation comments live in the issues API)
-    # ------------------------------------------------------------------
-
-    async def post_comment(self, repo: str, number: int, body: str) -> str:
-        response = await self._request(
-            "POST", f"/repos/{repo}/issues/{number}/comments", headers=ACCEPT_JSON, json={"body": body}
-        )
-        return response.json()["html_url"]
-
-    async def upsert_comment(self, repo: str, number: int, body: str) -> str:
-        """Update the bot's review comment on the PR, or create it if there isn't one.
-
-        Safe to repeat after a timeout: if a "lost" POST actually succeeded, the
-        listing finds that comment and it gets updated, not duplicated.
-        A comment counts as ours only if it has the marker AND was written by the
-        token's own login: anyone can type the (invisible) marker.
-        """
-        marked_body = body if COMMENT_MARKER in body else f"{COMMENT_MARKER}\n{body}"
-        login = await self._get_login()
-
-        for comment in await self._list_comments(repo, number):
-            author = (comment.get("user") or {}).get("login")
-            if author == login and COMMENT_MARKER in (comment.get("body") or ""):
-                return await self._update_comment(repo, comment["id"], marked_body)
-
-        return await self.post_comment(repo, number, marked_body)
-
-    async def _get_login(self) -> str:
-        """The login the token acts as (with a PAT, that's you; with an App, `name[bot]`)."""
-        if self._login is None:
-            response = await self._request("GET", "/user", headers=ACCEPT_JSON)
-            login: str = response.json()["login"]
-            self._login = login
-            return login
-        return self._login
-
-    async def _list_comments(self, repo: str, number: int) -> list[dict]:
-        comments: list[dict] = []
-        url: str | None = f"/repos/{repo}/issues/{number}/comments?per_page=100"
-        pages = 0
-
-        while url is not None:
-            if pages == MAX_COMMENT_PAGES:
-                logger.warning("%s#%s: stopped listing comments after %d pages", repo, number, pages)
-                break
-            response = await self._request("GET", url, headers=ACCEPT_JSON)
-            comments.extend(response.json())
-            pages += 1
-            next_link = response.links.get("next")
-            url = next_link["url"] if next_link else None
-
-        return comments
-
-    async def _update_comment(self, repo: str, comment_id: int, body: str) -> str:
-        response = await self._request(
-            "PATCH", f"/repos/{repo}/issues/comments/{comment_id}", headers=ACCEPT_JSON, json={"body": body}
-        )
-        return response.json()["html_url"]
 
 
 def _file_bytes(data: Any, path: str, *, max_bytes: int) -> bytes:

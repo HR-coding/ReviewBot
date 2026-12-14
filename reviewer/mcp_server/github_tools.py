@@ -4,7 +4,7 @@ Everything the read tools return was written by the PR author: untrusted, like
 the diff. A failure the model can act on (wrong path, bad range, file too
 large) is a ToolError, so the model sees the message and can try again.
 
-post_review_comment, post_review and reply_to_review_comment write to GitHub;
+post_review and reply_to_review_comment write to GitHub;
 get_compare_diff serves the host's incremental reviews. They are on the server
 for the host's own use and never offered to the model: the host's allowlist
 decides that, because a prompt injection in the diff could otherwise make the
@@ -36,17 +36,12 @@ from reviewer.mcp_server.context import AppContext
 # cost the model too much context; GitHub's JSON form also stops at 1 MB.
 MAX_FILE_BYTES = 200_000
 
-# Hints for clients, not enforcement: the read tools change nothing, and posting
-# replaces the bot's earlier review on the PR (destructive) but gives the same
-# result when repeated (idempotent).
+# Hints for clients, not enforcement: the read tools change nothing.
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
-POSTS_TO_GITHUB = ToolAnnotations(
-    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True
-)
 # A review is added, never replaced, and repeating it returns the same review.
 POSTS_REVIEW = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 # A reply is added each time it is called.
-POSTS_TO_GITHUB_ONCE = ToolAnnotations(
+POSTS_REPLY = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
 )
 
@@ -115,21 +110,6 @@ def register_github_tools(mcp: MCPServer[AppContext]) -> None:
 
         return select_lines(decode_text(data, path), start_line, end_line)
 
-    @mcp.tool(annotations=POSTS_TO_GITHUB)
-    async def post_review_comment(
-        repo: Repo, pr_number: PRNumber, body: CommentBody, ctx: Context[AppContext]
-    ) -> PostedComment:
-        """Post the review as the bot's comment on the pull request, replacing its previous review.
-
-        Host only: never offered to the model.
-        """
-        gh = ctx.request_context.lifespan_context.gh
-        try:
-            url = await gh.upsert_comment(repo, pr_number, body)
-        except GitHubAPIError as err:
-            raise ToolError(f"could not post the review on {repo}#{pr_number}: {err}") from err
-        return PostedComment(url=url)
-
 
 def register_review_tools(mcp: MCPServer[AppContext]) -> None:
     @mcp.tool(annotations=POSTS_REVIEW)
@@ -153,7 +133,7 @@ def register_review_tools(mcp: MCPServer[AppContext]) -> None:
             raise ToolError(f"could not post the review on {repo}#{pr_number}: {err}") from err
         return PostedReviewResult(url=posted.html_url, comment_ids=posted.comment_ids)
 
-    @mcp.tool(annotations=POSTS_TO_GITHUB_ONCE)
+    @mcp.tool(annotations=POSTS_REPLY)
     async def reply_to_review_comment(
         repo: Repo, pr_number: PRNumber, comment_id: CommentId, body: CommentBody, ctx: Context[AppContext]
     ) -> PostedComment:

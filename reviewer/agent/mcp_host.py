@@ -191,7 +191,12 @@ class ReviewServer:
     async def post_review(
         self, repo: str, number: int, head_sha: str, body: str, comments: list[dict[str, Any]]
     ) -> tuple[str, list[int | None]]:
-        """Post a review with inline comments ({path, line, body}). Returns its URL and the comment ids."""
+        """Post a review with inline comments ({path, line, body}). Returns its URL and the comment ids.
+
+        A body over the limit the server publishes (maxLength in the tool's
+        schema) is cut with a note, instead of failing the post on every retry.
+        The limit is read from the server, so it is defined in one place.
+        """
         limit = await self._comment_limit()
         result = await self._host_call(
             "post_review",
@@ -221,20 +226,6 @@ class ReviewServer:
             includes_merge=bool(data.get("includes_merge", True)),
             diff=str(data.get("diff", "")),
         )
-
-    async def post_review_comment(self, repo: str, number: int, body: str) -> str:
-        """Post (or replace) the bot's review comment. Returns its URL.
-
-        A body over the limit the server publishes (maxLength in the tool's
-        schema) is cut with a note, instead of failing the post on every retry.
-        The limit is read from the server, so it is defined in one place.
-        """
-        body = _fit(body, await self._comment_limit())
-        result = await self._host_call("post_review_comment", {"repo": repo, "pr_number": number, "body": body})
-        url = (result.structured_content or {}).get("url")
-        if not isinstance(url, str):
-            raise ServerToolError(f"post_review_comment returned no URL: {result.structured_content!r}")
-        return url
 
     async def model_tools(self, pinned: PinnedArguments) -> list[ModelTool]:
         """The allowlisted tools, with the pinned arguments taken out of their schemas."""
