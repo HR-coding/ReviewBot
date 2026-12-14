@@ -11,8 +11,10 @@ import asyncio
 import base64
 import logging
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
@@ -38,6 +40,35 @@ ACCEPT_SHA = {"Accept": "application/vnd.github.sha"}
 # Hidden marker (invisible once GitHub renders the Markdown) that identifies the
 # bot's review comment, so a later push updates it instead of adding another.
 COMMENT_MARKER = "<!-- pr-reviewer -->"
+# A review's body starts with REVIEW_MARKER + head sha + " -->"; each inline comment
+# ends with "<!-- pr-reviewer:finding N -->", N its index in the posted review.
+REVIEW_MARKER = "<!-- pr-reviewer:review "
+_FINDING_MARKER = re.compile(r"<!-- pr-reviewer:finding (\d+) -->")
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewCommentDraft:
+    """One inline comment to post: on `line` of the new version of `path`."""
+
+    path: str
+    line: int
+    body: str
+
+
+@dataclass(frozen=True, slots=True)
+class PostedReview:
+    id: int
+    html_url: str
+    comment_ids: list[int | None]  # per draft, in order; None if GitHub didn't return it
+
+
+def _comment_marker(index: int) -> str:
+    return f"<!-- pr-reviewer:finding {index} -->"
+
+
+def _marker_index(body: str) -> int | None:
+    match = _FINDING_MARKER.search(body)
+    return int(match.group(1)) if match else None
 
 # Upper bound on comment pages to scan (100 comments each) when looking for the
 # bot's own comment, so a huge thread can't keep the task paging forever.
@@ -256,6 +287,99 @@ class GitHubClient:
         if not is_valid_sha(sha):
             raise GitHubAPIError(f"head of {repo}@{branch}: not a commit sha")
         return sha
+
+    # ------------------------------------------------------------------
+    # Reviews (inline comments live in the pulls API)
+    # ------------------------------------------------------------------
+
+    async def compare_diff(self, repo: str, base: str, head: str) -> tuple[str, str]:
+        """(status, diff) of `base...head`: what the commits after `base` changed.
+
+        status is GitHub's: "ahead" (head builds on base), "identical", "behind"
+        or "diverged" (history was rewritten). A 404 (base no longer exists, e.g.
+        after a force-push and garbage collection) raises GitHubAPIError.
+        """
+        url = f"/repos/{repo}/compare/{base}...{head}"
+        info = await self._request("GET", url, headers=ACCEPT_JSON, params={"per_page": 1})
+        status = str(info.json().get("status", ""))
+        diff = await self._request("GET", url, headers=ACCEPT_DIFF)
+        return status, diff.text
+
+    async def create_review(
+        self, repo: str, number: int, *, commit_id: str, body: str, comments: list[ReviewCommentDraft]
+    ) -> PostedReview:
+        """Post a review (event COMMENT) with inline comments on `commit_id`, unless the bot already did.
+
+        GitHub refuses the whole review (422) if one comment's line isn't in the
+        diff, so callers validate first. A POST that timed out may still have
+        worked: the bot's reviews on this commit are listed first, so a retry
+        finds the earlier one instead of posting twice. A review counts as ours
+        only if the token's own login wrote it and its body has the marker.
+        Each comment's body gets a hidden marker with its index, which is how
+        the posted comment ids are matched back to `comments`.
+        """
+        marked_body = f"{REVIEW_MARKER}{commit_id} -->\n{body}"
+        existing = await self._find_review(repo, number, commit_id)
+        if existing is None:
+            response = await self._request(
+                "POST",
+                f"/repos/{repo}/pulls/{number}/reviews",
+                headers=ACCEPT_JSON,
+                json={
+                    "commit_id": commit_id,
+                    "body": marked_body,
+                    "event": "COMMENT",
+                    "comments": [
+                        {"path": c.path, "line": c.line, "side": "RIGHT", "body": f"{c.body}\n{_comment_marker(i)}"}
+                        for i, c in enumerate(comments)
+                    ],
+                },
+            )
+            existing = response.json()
+        review_id = int(existing["id"])
+        posted = await self._review_comments(repo, number, review_id)
+        comment_ids: list[int | None] = [None] * len(comments)
+        for comment in posted:
+            index = _marker_index(comment.get("body") or "")
+            if index is not None and 0 <= index < len(comments):
+                comment_ids[index] = int(comment["id"])
+        return PostedReview(id=review_id, html_url=str(existing.get("html_url", "")), comment_ids=comment_ids)
+
+    async def reply_to_review_comment(self, repo: str, number: int, comment_id: int, body: str) -> str:
+        response = await self._request(
+            "POST",
+            f"/repos/{repo}/pulls/{number}/comments/{comment_id}/replies",
+            headers=ACCEPT_JSON,
+            json={"body": body},
+        )
+        return response.json()["html_url"]
+
+    async def _find_review(self, repo: str, number: int, commit_id: str) -> dict | None:
+        login = await self._get_login()
+        marker = f"{REVIEW_MARKER}{commit_id} -->"
+        for review in await self._list_pages(f"/repos/{repo}/pulls/{number}/reviews?per_page=100"):
+            author = (review.get("user") or {}).get("login")
+            if author == login and marker in (review.get("body") or ""):
+                return review
+        return None
+
+    async def _review_comments(self, repo: str, number: int, review_id: int) -> list[dict]:
+        return await self._list_pages(f"/repos/{repo}/pulls/{number}/reviews/{review_id}/comments?per_page=100")
+
+    async def _list_pages(self, first_url: str) -> list[dict]:
+        items: list[dict] = []
+        url: str | None = first_url
+        for _ in range(MAX_COMMENT_PAGES):
+            if url is None:
+                break
+            response = await self._request("GET", url, headers=ACCEPT_JSON)
+            items.extend(response.json())
+            next_link = response.links.get("next")
+            url = next_link["url"] if next_link else None
+        else:
+            if url is not None:
+                logger.warning("stopped listing %s after %d pages", first_url, MAX_COMMENT_PAGES)
+        return items
 
     # ------------------------------------------------------------------
     # Comments (a PR's conversation comments live in the issues API)
