@@ -18,7 +18,10 @@ from pathlib import Path  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+from reviewer.agent import graph  # noqa: E402
 from reviewer.agent.mcp_host import CheckRecord, PinnedArguments, ReviewOutcome  # noqa: E402
+from reviewer.agent.memory import open_memory  # noqa: E402
+from reviewer.agent.schemas import Finding, OpenFinding, ReviewResult  # noqa: E402
 from reviewer.ingest import webhook  # noqa: E402
 from reviewer.rag.models import RepoDoc  # noqa: E402
 
@@ -136,63 +139,106 @@ def queued(monkeypatch) -> list:
 class FakeReviewServer:
     """Stand-in for the MCP connection (`ReviewServer`) in the webhook tests.
 
-    `comments_posted` records every `post_review_comment` call (repo, number, body).
-    How a post becomes PATCH vs POST is tested in test_github.py; here we only
-    check that the task calls it with the right arguments.
+    `reviews_posted` records every `post_review` (repo, number, head_sha, body,
+    comments) and `replies` every reply (repo, number, comment_id, body). How
+    GitHub is called is tested in test_mcp_host.py; here only what the task asks for.
     """
 
     def __init__(self) -> None:
         # A real git diff (3 files, +3 / -2), because the task parses it.
         self.diff_to_return = (FIXTURES_DIR / "diffs" / "16_multi_file.diff").read_bytes().decode("utf-8")
         self.error_to_raise: Exception | None = None
-        self.comments_posted: list[tuple[str, int, str]] = []
+        self.reviews_posted: list[tuple[str, int, str, str, list[dict]]] = []
+        self.replies: list[tuple[str, int, int, str]] = []
         self.docs_to_return: list[RepoDoc] = []
         self.docs_requested: list[tuple[str, str]] = []  # (repo, diff)
         self.docs_limits: list[int | None] = []
+        # base...head: (status, diff), or an exception to raise (e.g. the base commit is gone).
+        self.compare_to_return: tuple[str, str] | Exception = ("ahead", "")
+        self.compared: list[tuple[str, str]] = []
+        self.pr_diffs_fetched = 0
 
     async def get_pr_diff(self, repo: str, number: int) -> str:
         if self.error_to_raise is not None:
             raise self.error_to_raise
+        self.pr_diffs_fetched += 1
         return self.diff_to_return
+
+    async def get_compare_diff(self, repo: str, base_sha: str, head_sha: str) -> tuple[str, str]:
+        self.compared.append((base_sha, head_sha))
+        if isinstance(self.compare_to_return, Exception):
+            raise self.compare_to_return
+        return self.compare_to_return
 
     async def find_repo_docs(self, repo: str, diff: str, *, limit: int | None = None) -> list[RepoDoc]:
         self.docs_requested.append((repo, diff))
         self.docs_limits.append(limit)
         return list(self.docs_to_return)
 
-    async def post_review_comment(self, repo: str, number: int, body: str) -> str:
-        self.comments_posted.append((repo, number, body))
-        return f"https://github.com/{repo}/pull/{number}#issuecomment-1"
+    async def post_review(
+        self, repo: str, number: int, head_sha: str, body: str, comments: list[dict]
+    ) -> tuple[str, list[int | None]]:
+        self.reviews_posted.append((repo, number, head_sha, body, comments))
+        start = 1000 * len(self.reviews_posted)
+        return f"https://github.com/{repo}/pull/{number}#pullrequestreview-1", [start + i for i in range(len(comments))]
+
+    async def reply_to_review_comment(self, repo: str, number: int, comment_id: int, body: str) -> str:
+        self.replies.append((repo, number, comment_id, body))
+        return f"https://github.com/{repo}/pull/{number}#discussion_r{comment_id}"
+
+    @property
+    def bodies(self) -> list[str]:
+        return [body for *_, body, _ in self.reviews_posted]
 
 
 @pytest.fixture
-def fake_server(monkeypatch) -> FakeReviewServer:
-    """Replace `webhook.open_review_server`, so no test starts the MCP server or reaches GitHub."""
+def fake_server(monkeypatch, tmp_path) -> FakeReviewServer:
+    """Replace `webhook.open_review_server`, so no test starts the MCP server or reaches GitHub.
+
+    The review memory goes in a file of the test's own, so tests never share it.
+    """
     fake = FakeReviewServer()
 
     @contextlib.asynccontextmanager
     async def open_fake() -> AsyncGenerator[FakeReviewServer, None]:
         yield fake
 
+    @contextlib.asynccontextmanager
+    async def open_test_memory():
+        async with open_memory(tmp_path / "memory.sqlite") as saver:
+            yield saver
+
     monkeypatch.setattr(webhook, "open_review_server", open_fake)
+    monkeypatch.setattr(webhook, "open_memory", open_test_memory)
     return fake
 
 
-class FakeReview:
-    """Stand-in for `review_with_tools`: records each diff and its pinned values, returns a canned review.
+def a_finding(**fields) -> Finding:
+    """A finding on calc.py line 2 (an added line of the default fake diff), unless told otherwise."""
+    defaults = dict(
+        path="calc.py", line=2, severity="warning", category="bug", title="FAKE FINDING", explanation="It is wrong."
+    )
+    return Finding(**{**defaults, **fields})
 
-    Set `error_to_raise` to make it fail like the real one would (e.g. a
-    `ReviewError` for a Gemini rate limit), and `checks_to_return` for checks
-    the "model" ran.
+
+class FakeReview:
+    """Stand-in for `ReviewSession`: records what each review was given, returns canned results.
+
+    `results_to_return` is used in order: the first for the review, the next
+    ones for each correction (the last one repeats). Set `error_to_raise` to
+    fail like the real one (e.g. a `ReviewError` for a Gemini rate limit), and
+    `checks_to_return` for checks the "model" ran.
     """
 
     def __init__(self) -> None:
-        self.review_to_return = "FAKE REVIEW"
+        self.results_to_return: list[ReviewResult] = [ReviewResult(findings=[a_finding()])]
         self.checks_to_return: list[CheckRecord] = []
         self.error_to_raise: Exception | None = None
         self.diffs_reviewed: list[str] = []
         self.pinned: list[PinnedArguments] = []
         self.docs: list[list[RepoDoc] | None] = []
+        self.previous: list[list[OpenFinding]] = []
+        self.corrections: list[list[str]] = []
         # Stand-in for the model choosing docs: keeps the candidates whose path is here (None = all).
         self.docs_to_pick: set[str] | None = None
         self.docs_offered: list[list[RepoDoc]] = []
@@ -203,25 +249,48 @@ class FakeReview:
             return list(candidates)
         return [c for c in candidates if c.path in self.docs_to_pick]
 
-    async def __call__(
-        self, diff: str, *, pinned: PinnedArguments, server: object, docs: list[RepoDoc] | None = None
-    ) -> ReviewOutcome:
+    def session(
+        self,
+        diff: str,
+        *,
+        pinned: PinnedArguments,
+        server: object,
+        docs: list[RepoDoc] | None = None,
+        previous: list[OpenFinding] | None = None,
+        generate_fn: object = None,
+    ) -> "FakeSession":
         self.diffs_reviewed.append(diff)
         self.pinned.append(pinned)
         self.docs.append(docs)
-        if self.error_to_raise is not None:
-            raise self.error_to_raise
-        return ReviewOutcome(self.review_to_return, list(self.checks_to_return))
+        self.previous.append(list(previous or []))
+        return FakeSession(self)
+
+
+class FakeSession:
+    def __init__(self, review: FakeReview) -> None:
+        self._review = review
+        self._answers = 0
+
+    def _next(self) -> ReviewOutcome:
+        if self._review.error_to_raise is not None:
+            raise self._review.error_to_raise
+        results = self._review.results_to_return
+        result = results[min(self._answers, len(results) - 1)]
+        self._answers += 1
+        return ReviewOutcome(result, list(self._review.checks_to_return))
+
+    async def review(self) -> ReviewOutcome:
+        return self._next()
+
+    async def correct(self, problems: list[str]) -> ReviewOutcome:
+        self._review.corrections.append(list(problems))
+        return self._next()
 
 
 @pytest.fixture
 def fake_review(monkeypatch) -> FakeReview:
-    """Replace `webhook.review_with_tools` with a FakeReview, so no test calls Gemini.
-
-    Patched on `webhook` because that's where the task looks the name up
-    (the `from ... import` copied it there).
-    """
+    """Replace the model's side of the review (the session and the doc pick), so no test calls Gemini."""
     fake = FakeReview()
-    monkeypatch.setattr(webhook, "review_with_tools", fake)
+    monkeypatch.setattr(graph, "ReviewSession", fake.session)
     monkeypatch.setattr(webhook, "pick_docs", fake.pick_docs)
     return fake
