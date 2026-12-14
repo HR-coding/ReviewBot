@@ -348,18 +348,17 @@ class TestCaps:
 
 @pytest.mark.anyio
 class TestHostCalls:
-    async def test_host_fetches_the_diff_and_posts_the_review(self, server, github):
+    async def test_host_fetches_the_diff(self, server):
         assert await server.get_pr_diff("owner/name", 7) == DIFF
-        url = await server.post_review_comment("owner/name", 7, "### Review")
-        assert url.endswith("#issuecomment-1")
-        assert github.requests[-1].method == "POST"
 
-    async def test_review_too_long_for_github_is_cut_with_a_note(self, server, github):
-        await server.post_review_comment("owner/name", 7, "x" * 70_000)
-        posted = github.requests[-1].read().decode()
-        body = json.loads(posted)["body"]
-        assert len(body) <= 65_000 + len("<!-- pr-reviewer -->\n")  # the limit the server publishes, plus the marker
-        assert body.endswith("_…the review was cut here: it is longer than a GitHub comment can be._")
+    async def test_a_review_too_long_for_github_is_cut_with_a_note(self, server, github):
+        await server.post_review("owner/name", 7, SHA, "x" * 70_000, [{"path": "stats.py", "line": 1, "body": "y" * 70_000}])
+        (post,) = [r for r in github.requests if r.method == "POST"]
+        sent = json.loads(post.read())
+        note = "_…the review was cut here: it is longer than a GitHub comment can be._"
+        marker_room = 100  # the review's and the comment's hidden markers
+        assert len(sent["body"]) <= 65_000 + marker_room and note in sent["body"]
+        assert len(sent["comments"][0]["body"]) <= 65_000 + marker_room and note in sent["comments"][0]["body"]
 
     async def test_a_review_posts_inline_comments_on_the_head_commit(self, server, github):
         comments = [{"path": "stats.py", "line": 1, "body": "first"}, {"path": "stats.py", "line": 2, "body": "second"}]

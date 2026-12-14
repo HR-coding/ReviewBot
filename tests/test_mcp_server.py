@@ -6,6 +6,7 @@ directory, and no Docker.
 """
 
 import base64
+import json
 from pathlib import Path
 
 import httpx
@@ -215,61 +216,90 @@ class TestGetFileContent:
 
 
 
-def comment_api(requests: list[httpx.Request], existing: list[dict] | None = None):
-    """GitHub's side of an upsert: who am I, the PR's comments, then POST or PATCH."""
+def review_api(requests: list[httpx.Request]):
+    """GitHub's side of posting a review: who am I, the PR's reviews, POST, the review's comments."""
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/user":
+        path = request.url.path
+        if path == "/user":
             return httpx.Response(200, json={"login": "review-bot"})
+        if path.endswith("/comments") and request.method == "GET":
+            return httpx.Response(200, json=[{"id": 77, "body": "x\n<!-- pr-reviewer:finding 0 -->"}])
         if request.method == "GET":
-            return httpx.Response(200, json=existing or [])
-        return httpx.Response(201 if request.method == "POST" else 200, json={"html_url": "https://github.com/c/1"})
+            return httpx.Response(200, json=[])
+        if path.endswith("/replies"):
+            return httpx.Response(201, json={"html_url": "https://github.com/r/1"})
+        return httpx.Response(200, json={"id": 5, "html_url": "https://github.com/rv/5"})
 
     return handler
 
 
 @pytest.mark.anyio
-class TestPostReviewComment:
-    async def post(self, handler, requests, base, **arguments):
+class TestPostReview:
+    async def call(self, handler, requests, base, name="post_review", **arguments):
         server = make_server(handler, requests, base)
-        arguments = {"repo": "owner/name", "pr_number": 7, "body": "### Review\nLooks fine.", **arguments}
+        defaults = {
+            "post_review": {
+                "repo": "owner/name",
+                "pr_number": 7,
+                "head_sha": SHA,
+                "body": "summary",
+                "comments": [{"path": "stats.py", "line": 3, "body": "divides by zero"}],
+            },
+            "reply_to_review_comment": {"repo": "owner/name", "pr_number": 7, "comment_id": 77, "body": "fixed"},
+        }[name]
         async with Client(server, raise_exceptions=True) as client:
-            return await client.call_tool("post_review_comment", arguments)
+            return await client.call_tool(name, {**defaults, **arguments})
 
-    async def test_posts_the_review_and_returns_its_url(self, requests, base):
-        result = await self.post(comment_api(requests), requests, base)
+    async def test_posts_the_review_and_returns_its_url_and_comment_ids(self, requests, base):
+        result = await self.call(review_api(requests), requests, base)
         assert not result.is_error
-        assert result.structured_content == {"url": "https://github.com/c/1"}
-        post = requests[-1]
-        assert (post.method, post.url.path) == ("POST", "/repos/owner/name/issues/7/comments")
-        assert "### Review" in post.read().decode()
+        assert result.structured_content == {"url": "https://github.com/rv/5", "comment_ids": [77]}
+        (post,) = [r for r in requests if r.method == "POST"]
+        assert post.url.path == "/repos/owner/name/pulls/7/reviews"
+        assert json.loads(post.read())["event"] == "COMMENT"
 
-    async def test_replaces_the_bots_previous_review(self, requests, base):
-        mine = {"id": 42, "user": {"login": "review-bot"}, "body": "<!-- pr-reviewer -->\nold review"}
-        result = await self.post(comment_api(requests, [mine]), requests, base)
-        assert not result.is_error
-        assert (requests[-1].method, requests[-1].url.path) == ("PATCH", "/repos/owner/name/issues/comments/42")
-
-    @pytest.mark.parametrize("arguments", [{"body": ""}, {"body": "x" * 65_001}, {"repo": "../x"}, {"pr_number": 0}])
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"body": ""},
+            {"body": "x" * 65_001},
+            {"repo": "../x"},
+            {"pr_number": 0},
+            {"head_sha": "main"},
+            {"comments": [{"path": "../etc/passwd", "line": 1, "body": "x"}]},
+            {"comments": [{"path": "a.py", "line": 0, "body": "x"}]},
+            {"comments": [{"path": "a.py", "line": 1, "body": ""}]},
+            {"comments": [{"path": "a.py", "line": 1, "body": "x"}] * 51},
+        ],
+    )
     async def test_invalid_arguments_never_reach_github(self, requests, base, arguments):
-        result = await self.post(comment_api(requests), requests, base, **arguments)
+        result = await self.call(review_api(requests), requests, base, **arguments)
         assert result.is_error
         assert requests == []
 
     async def test_github_error_is_reported(self, requests, base):
-        result = await self.post(lambda _request: httpx.Response(403, json={"message": "Forbidden"}), requests, base)
+        result = await self.call(lambda _request: httpx.Response(403, json={"message": "Forbidden"}), requests, base)
         assert result.is_error
         assert "could not post the review on owner/name#7" in text_of(result)
 
-    async def test_annotations_mark_reads_and_the_write(self, server):
+    async def test_a_reply_returns_its_url(self, requests, base):
+        result = await self.call(review_api(requests), requests, base, name="reply_to_review_comment")
+        assert result.structured_content == {"url": "https://github.com/r/1"}
+        assert requests[-1].url.path == "/repos/owner/name/pulls/7/comments/77/replies"
+
+    async def test_annotations_mark_reads_and_writes(self, server):
         async with Client(server, raise_exceptions=True) as client:
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        for name in ("get_pr_diff", "get_file_content"):
+        for name in ("get_pr_diff", "get_file_content", "get_compare_diff"):
             read = tools[name].annotations
             assert read is not None and read.read_only_hint is True
-        write = tools["post_review_comment"].annotations
-        assert write is not None
-        assert (write.read_only_hint, write.destructive_hint, write.idempotent_hint) == (False, True, True)
+        review = tools["post_review"].annotations
+        assert review is not None
+        assert (review.read_only_hint, review.destructive_hint, review.idempotent_hint) == (False, False, True)
+        reply = tools["reply_to_review_comment"].annotations
+        assert reply is not None
+        assert (reply.read_only_hint, reply.destructive_hint, reply.idempotent_hint) == (False, False, False)
 
 
 @pytest.mark.anyio

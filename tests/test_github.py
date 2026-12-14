@@ -8,8 +8,8 @@ import httpx
 import pytest
 
 from reviewer.github import (
-    COMMENT_MARKER,
     MAX_COMMENT_PAGES,
+    REVIEW_MARKER,
     FileNotFoundInRepoError,
     FileTooLargeError,
     GitHubAPIError,
@@ -20,6 +20,7 @@ from reviewer.github import (
     is_valid_repo_path,
     is_valid_sha,
 )
+from reviewer.github.client import PostedReview, ReviewCommentDraft
 
 TOKEN = "ghp_TEST_SECRET_123"
 NOW = 1_700_000_000.0  # the fake wall clock (Unix time) every client in this file sees
@@ -99,7 +100,7 @@ async def test_get_pr_diff_request_shape(make_client):
 
 
 @pytest.mark.anyio
-async def test_post_comment_request_shape(make_client):
+async def test_reply_request_shape(make_client):
     captured: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -107,12 +108,12 @@ async def test_post_comment_request_shape(make_client):
         return httpx.Response(201, json={"html_url": "https://github.com"})
 
     async with make_client(handler) as gh:
-        url = await gh.post_comment("o/r", 1, "hi")
+        url = await gh.reply_to_review_comment("o/r", 1, 5, "hi")
 
     assert url == "https://github.com"
     req = captured[0]
     assert req.method == "POST"
-    assert req.url.path == "/repos/o/r/issues/1/comments"
+    assert req.url.path == "/repos/o/r/pulls/1/comments/5/replies"
     assert json.loads(req.content) == {"body": "hi"}
 
 
@@ -244,7 +245,7 @@ class TestRateLimits:
         )
 
         async with make_client(handler) as gh:
-            assert await gh.post_comment("o/r", 1, "hi") == "https://github.com/c/1"
+            assert await gh.reply_to_review_comment("o/r", 1, 5, "hi") == "https://github.com/c/1"
 
         assert len(requests) == 2
 
@@ -326,7 +327,7 @@ class TestPostSafety:
 
         async with make_client(handler) as gh:
             with pytest.raises(GitHubAPIError) as exc_info:
-                await gh.post_comment("o/r", 1, "hi")
+                await gh.reply_to_review_comment("o/r", 1, 5, "hi")
 
         assert len(requests) == 1
         assert sleeps.delays == []
@@ -342,7 +343,7 @@ class TestPostSafety:
         handler, requests = scripted(error, httpx.Response(201, json={"html_url": "https://github.com/c/1"}))
 
         async with make_client(handler) as gh:
-            assert await gh.post_comment("o/r", 1, "hi") == "https://github.com/c/1"
+            assert await gh.reply_to_review_comment("o/r", 1, 5, "hi") == "https://github.com/c/1"
 
         assert len(requests) == 2
 
@@ -352,7 +353,7 @@ class TestPostSafety:
 
         async with make_client(handler) as gh:
             with pytest.raises(GitHubAPIError) as exc_info:
-                await gh.post_comment("o/r", 1, "hi")
+                await gh.reply_to_review_comment("o/r", 1, 5, "hi")
 
         assert exc_info.value.status_code == 502
         assert len(requests) == 1
@@ -387,29 +388,32 @@ async def test_each_retry_is_logged_without_the_token(make_client, caplog):
     assert TOKEN not in caplog.text
 
 
-# ---------------------------------------------------------------- upsert_comment
+# ---------------------------------------------------------------- create_review
 
 BOT = "review-bot"  # the login the token acts as (GET /user)
+HEAD = "1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e"
+DRAFTS = [ReviewCommentDraft("a.py", 3, "first"), ReviewCommentDraft("b.py", 9, "second")]
 
 
-def comment(comment_id: int, login: str, body: str) -> dict:
-    """A comment in GitHub's REST shape (only the fields the client reads)."""
-    return {"id": comment_id, "user": {"login": login}, "body": body}
+def review(review_id: int, login: str, body: str) -> dict:
+    """A review in GitHub's REST shape (only the fields the client reads)."""
+    return {"id": review_id, "user": {"login": login}, "body": body, "html_url": f"https://github.com/r/{review_id}"}
 
 
 class FakeGitHubAPI:
-    """A tiny stateful GitHub: /user, list (paginated) / create / update issue comments.
+    """A tiny stateful GitHub: /user, a PR's reviews (paginated), create one, list its comments.
 
     Use it as the MockTransport handler. `calls` records (method, path) for each
     request. Set `lose_next_post_reply = True` to make the next POST *succeed*
-    (the comment is stored) but raise ReadTimeout.
+    (the review is stored) but raise ReadTimeout.
     """
 
-    def __init__(self, comments: list[dict] | None = None, *, per_page: int = 100) -> None:
-        self.comments = list(comments or [])
+    def __init__(self, reviews: list[dict] | None = None, *, per_page: int = 100) -> None:
+        self.reviews = list(reviews or [])
+        self.comments: dict[int, list[dict]] = {}  # review id -> its inline comments
         self.per_page = per_page
         self.calls: list[tuple[str, str]] = []
-        self.patched: dict[int, str] = {}
+        self.posted: list[dict] = []
         self.lose_next_post_reply = False
         self._next_id = 1000
 
@@ -420,27 +424,30 @@ class FakeGitHubAPI:
         if method == "GET" and path == "/user":
             return httpx.Response(200, json={"login": BOT})
 
-        if method == "GET" and path.endswith("/comments"):
+        if method == "GET" and path.endswith("/reviews"):
             page = int(request.url.params.get("page", "1"))
             start = (page - 1) * self.per_page
             headers = {}
-            if start + self.per_page < len(self.comments):
+            if start + self.per_page < len(self.reviews):
                 headers["link"] = f'<https://api.github.com{path}?per_page={self.per_page}&page={page + 1}>; rel="next"'
-            return httpx.Response(200, json=self.comments[start:start + self.per_page], headers=headers)
+            return httpx.Response(200, json=self.reviews[start:start + self.per_page], headers=headers)
 
-        if method == "POST" and path.endswith("/comments"):
-            body = json.loads(request.content)["body"]
-            self.comments.append(comment(self._next_id, BOT, body))
+        if method == "GET" and path.endswith("/comments"):
+            return httpx.Response(200, json=self.comments.get(int(path.split("/")[-2]), []))
+
+        if method == "POST" and path.endswith("/reviews"):
+            sent = json.loads(request.content)
+            self.posted.append(sent)
+            new = review(self._next_id, BOT, sent["body"])
+            self.reviews.append(new)
+            self.comments[self._next_id] = [
+                {"id": 5000 + i, "body": c["body"]} for i, c in enumerate(sent["comments"])
+            ][::-1]  # not promised to come back in the order sent
             self._next_id += 1
             if self.lose_next_post_reply:
                 self.lose_next_post_reply = False
                 raise httpx.ReadTimeout("saved, but the reply was lost")
-            return httpx.Response(201, json={"html_url": f"https://github.com/c/{self._next_id - 1}"})
-
-        if method == "PATCH" and "/issues/comments/" in path:
-            comment_id = int(path.rsplit("/", 1)[1])
-            self.patched[comment_id] = json.loads(request.content)["body"]
-            return httpx.Response(200, json={"html_url": f"https://github.com/c/{comment_id}"})
+            return httpx.Response(200, json=new)
 
         return httpx.Response(404, text=f"unexpected {method} {path}")
 
@@ -449,101 +456,105 @@ class FakeGitHubAPI:
 
 
 @pytest.mark.anyio
-class TestUpsertComment:
-    """One review comment per PR: found by marker AND author, updated (PATCH) or created (POST)."""
+class TestCreateReview:
+    """One review per commit: found by marker AND author, else posted, with each comment's id matched back."""
 
-    async def test_creates_comment_with_marker_when_none_exists(self, make_client):
+    async def test_posts_a_comment_review_with_its_inline_comments(self, make_client):
         api = FakeGitHubAPI()
 
         async with make_client(api) as gh:
-            url = await gh.upsert_comment("o/r", 1, "the review")
+            posted = await gh.create_review("o/r", 1, commit_id=HEAD, body="summary", comments=DRAFTS)
 
-        assert api.methods() == ["GET", "GET", "POST"]  # /user, list, create
-        assert url == "https://github.com/c/1000"
-        assert api.comments[0]["body"] == f"{COMMENT_MARKER}\nthe review"
+        (sent,) = api.posted
+        assert sent["commit_id"] == HEAD and sent["event"] == "COMMENT"
+        assert sent["body"] == f"{REVIEW_MARKER}{HEAD} -->\nsummary"
+        assert [(c["path"], c["line"], c["side"]) for c in sent["comments"]] == [("a.py", 3, "RIGHT"), ("b.py", 9, "RIGHT")]
+        assert sent["comments"][0]["body"].startswith("first\n")
+        assert posted == PostedReview(id=1000, html_url="https://github.com/r/1000", comment_ids=[5000, 5001])
 
-    async def test_updates_own_comment_instead_of_posting(self, make_client):
-        # The second push of a PR edits the existing review.
-        api = FakeGitHubAPI([comment(42, BOT, f"{COMMENT_MARKER}\nold review")])
+    async def test_the_bots_review_of_this_commit_is_returned_not_posted_again(self, make_client):
+        api = FakeGitHubAPI([review(42, BOT, f"{REVIEW_MARKER}{HEAD} -->\nold")])
 
         async with make_client(api) as gh:
-            url = await gh.upsert_comment("o/r", 1, "new review")
+            posted = await gh.create_review("o/r", 1, commit_id=HEAD, body="summary", comments=[])
 
-        assert ("PATCH", "/repos/o/r/issues/comments/42") in api.calls
         assert "POST" not in api.methods()
-        assert api.patched[42] == f"{COMMENT_MARKER}\nnew review"
-        assert url == "https://github.com/c/42"
+        assert posted.id == 42
 
-    async def test_marker_in_someone_elses_comment_is_ignored(self, make_client):
-        # Anyone can type the invisible marker; we must not edit their comment.
-        api = FakeGitHubAPI([comment(7, "stranger", f"{COMMENT_MARKER}\nlol")])
-
-        async with make_client(api) as gh:
-            await gh.upsert_comment("o/r", 1, "the review")
-
-        assert "PATCH" not in api.methods()
-        assert api.methods()[-1] == "POST"
-
-    async def test_own_comment_without_marker_is_left_alone(self, make_client):
-        # With a PAT the bot IS you, so your normal comments share its login.
-        api = FakeGitHubAPI([comment(7, BOT, "a normal human comment")])
+    @pytest.mark.parametrize(
+        "existing",
+        [
+            review(7, BOT, f"{REVIEW_MARKER}{'a' * 40} -->\nan earlier commit"),
+            review(7, "stranger", f"{REVIEW_MARKER}{HEAD} -->\nanyone can type the marker"),
+            review(7, BOT, "with a PAT the bot is you: a normal human review"),
+        ],
+        ids=["another-commit", "someone-else", "no-marker"],
+    )
+    async def test_other_reviews_are_not_taken_for_ours(self, make_client, existing):
+        api = FakeGitHubAPI([existing])
 
         async with make_client(api) as gh:
-            await gh.upsert_comment("o/r", 1, "the review")
+            posted = await gh.create_review("o/r", 1, commit_id=HEAD, body="summary", comments=[])
 
-        assert "PATCH" not in api.methods()
-        assert api.methods()[-1] == "POST"
+        assert api.methods().count("POST") == 1
+        assert posted.id == 1000
 
-    async def test_finds_own_comment_on_a_later_page(self, make_client):
-        api = FakeGitHubAPI(
-            [comment(1, "a", "x"), comment(2, "b", "y"), comment(3, BOT, f"{COMMENT_MARKER}\nold")],
-            per_page=2,
-        )
+    async def test_finds_its_review_on_a_later_page(self, make_client):
+        mine = review(3, BOT, f"{REVIEW_MARKER}{HEAD} -->\nold")
+        api = FakeGitHubAPI([review(1, "a", "x"), review(2, "b", "y"), mine], per_page=2)
 
         async with make_client(api) as gh:
-            await gh.upsert_comment("o/r", 1, "new")
+            posted = await gh.create_review("o/r", 1, commit_id=HEAD, body="summary", comments=[])
 
-        list_calls = [c for c in api.calls if c[0] == "GET" and c[1].endswith("/comments")]
-        assert len(list_calls) == 2
-        assert 3 in api.patched
+        assert posted.id == 3 and "POST" not in api.methods()
 
     async def test_login_is_fetched_once_per_client(self, make_client):
         api = FakeGitHubAPI()
 
         async with make_client(api) as gh:
-            await gh.upsert_comment("o/r", 1, "first")
-            await gh.upsert_comment("o/r", 1, "second")
+            await gh.create_review("o/r", 1, commit_id=HEAD, body="first", comments=[])
+            await gh.create_review("o/r", 1, commit_id="b" * 40, body="second", comments=[])
 
         assert api.calls.count(("GET", "/user")) == 1
 
     async def test_stops_listing_after_the_page_cap(self, make_client):
-        # A huge thread can't keep the task paging forever.
-        many = [comment(i, "someone", "hi") for i in range(MAX_COMMENT_PAGES + 5)]
+        # A huge PR can't keep the task paging forever.
+        many = [review(i, "someone", "hi") for i in range(MAX_COMMENT_PAGES + 5)]
         api = FakeGitHubAPI(many, per_page=1)
 
         async with make_client(api) as gh:
-            await gh.upsert_comment("o/r", 1, "the review")
+            await gh.create_review("o/r", 1, commit_id=HEAD, body="summary", comments=[])
 
-        list_calls = [c for c in api.calls if c[0] == "GET" and c[1].endswith("/comments")]
+        list_calls = [c for c in api.calls if c[0] == "GET" and c[1].endswith("/reviews")]
         assert len(list_calls) == MAX_COMMENT_PAGES
 
-    async def test_retry_after_lost_post_reply_updates_instead_of_duplicating(self, make_client):
-        # The POST succeeds on GitHub but the reply
-        # is lost (ReadTimeout). The client must not blindly re-POST; the next
-        # upsert (a redelivery) finds the comment and PATCHes it → still ONE comment.
+    async def test_a_comment_without_its_marker_has_no_id(self, make_client):
+        api = FakeGitHubAPI()
+
+        async with make_client(api) as gh:
+            await gh.create_review("o/r", 1, commit_id=HEAD, body="summary", comments=DRAFTS)
+            api.comments[1000] = [{"id": 1, "body": "edited, marker gone"}]
+            posted = await gh.create_review("o/r", 1, commit_id=HEAD, body="summary", comments=DRAFTS)
+
+        assert posted.comment_ids == [None, None]
+
+    async def test_retry_after_lost_post_reply_finds_the_review_instead_of_duplicating(self, make_client):
+        # The POST succeeds on GitHub but the reply is lost (ReadTimeout). The
+        # client must not blindly re-POST; the next call (a redelivery) finds the
+        # review → still ONE review, with the comment ids.
         api = FakeGitHubAPI()
         api.lose_next_post_reply = True
 
         async with make_client(api) as gh:
             with pytest.raises(GitHubAPIError):
-                await gh.upsert_comment("o/r", 1, "the review")
+                await gh.create_review("o/r", 1, commit_id=HEAD, body="summary", comments=DRAFTS)
             assert api.methods().count("POST") == 1  # not retried
 
-            await gh.upsert_comment("o/r", 1, "the review")
+            posted = await gh.create_review("o/r", 1, commit_id=HEAD, body="summary", comments=DRAFTS)
 
-        assert len(api.comments) == 1
+        assert len(api.reviews) == 1
         assert api.methods().count("POST") == 1
-        assert api.methods()[-1] == "PATCH"
+        assert posted.comment_ids == [5000, 5001]
 
 
 class TestDownloadTarball:

@@ -107,7 +107,7 @@ class TestHostConnection:
     async def test_connects_with_the_token_and_lists_the_tools(self, live_url: str) -> None:
         async with open_review_server(live_url, TOKEN) as server:
             names = set(await server._listed_tools())  # pyright: ignore[reportPrivateUsage]
-        assert {"get_pr_diff", "get_file_content", "run_check", "post_review_comment", "find_repo_docs"} <= names
+        assert {"get_pr_diff", "get_file_content", "run_check", "find_repo_docs", "post_review", "get_compare_diff"} <= names
 
     async def test_a_wrong_token_is_a_server_tool_error(self, live_url: str) -> None:
         with pytest.raises(ServerToolError, match="MCP_SERVER_TOKEN"):
