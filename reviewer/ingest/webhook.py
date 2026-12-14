@@ -1,22 +1,18 @@
 from reviewer.ingest.signature import verify_github_signature
 from reviewer.config import settings
 from reviewer.ingest.events import PREvent
-from reviewer.agent.doc_picker import CANDIDATES as DOC_CANDIDATES
 from reviewer.agent.doc_picker import pick_docs
-from reviewer.agent.mcp_host import (
-    PinnedArguments,
-    ReviewOutcome,
-    ServerToolError,
-    checks_section,
-    open_review_server,
-    review_with_tools,
-)
-from reviewer.agent.nodes import MAX_DIFF_CHARS, ReviewError
+from reviewer.agent.graph import build_graph
+from reviewer.agent.mcp_host import PinnedArguments, ServerToolError, open_review_server
+from reviewer.agent.memory import open_memory
+from reviewer.agent.nodes import ReviewError, generate
+from reviewer.agent.state import RunContext, thread_id
 from reviewer.ingest.deduplication import DeliveryStore
-from reviewer.diff.parser import DiffParseError, FileDiff, parse_diff
-from reviewer.diff.filters import SkippedFile, filter_files
 
+import asyncio
+import contextlib
 import logging
+from collections.abc import AsyncIterator
 from fastapi import FastAPI, Request, Response, status, BackgroundTasks, Header, HTTPException
 from pydantic import ValidationError
 
@@ -36,25 +32,15 @@ PROCESSED_DELIVERIES = DeliveryStore(ttl_seconds=DELIVERY_TTL_SECONDS)
 app = FastAPI()
 
 
-def _comment_header(head_sha: str, files: list[FileDiff]) -> str:
-    """First lines of the review comment: the reviewed commit and the size of the change."""
-    additions = sum(file.additions for file in files)
-    deletions = sum(file.deletions for file in files)
-    noun = "file" if len(files) == 1 else "files"
-    return f"### 🤖 Review of {head_sha[:7]}\n_{len(files)} {noun} changed, +{additions} / −{deletions}_"
+_PR_LOCKS: dict[str, asyncio.Lock] = {}
 
 
-def _skipped_section(skipped: list[SkippedFile]) -> str:
-    """Comment footer listing every file left out of the review, so nothing is skipped silently.
-
-    Paths come from the PR author: inside a code span an "@name" doesn't ping
-    anyone, and a backtick in the path is replaced so it can't end the span early.
-    """
-    if not skipped:
-        return ""
-    items = "\n".join(f"- `{file.path.replace('`', "'")}` ({file.reason})" for file in skipped)
-    noun = "file" if len(skipped) == 1 else "files"
-    return f"\n\n**Not reviewed ({len(skipped)} {noun}):**\n{items}"
+@contextlib.asynccontextmanager
+async def _pr_lock(thread: str) -> AsyncIterator[None]:
+    """One review at a time per PR, in this process (Phase 6's queue orders them across workers)."""
+    lock = _PR_LOCKS.setdefault(thread, asyncio.Lock())
+    async with lock:
+        yield
 
 
 async def process_pull_request(delivery_id: str, repo: str, pr_number: int, head_sha: str) -> None:
@@ -78,55 +64,22 @@ async def process_pull_request(delivery_id: str, repo: str, pr_number: int, head
         return
 
     # On ANY failure, un-mark the delivery so a GitHub "Redeliver" is retried
-    # instead of being dropped as a duplicate.
+    # instead of being dropped as a duplicate. Memory only changes after a
+    # successful post, so a failed run leaves it as it was.
     try:
         logger.info("[%s] Reviewing %s#%s at %s", delivery_id, repo, pr_number, head_sha[:7])
-        async with open_review_server() as server:
-            diff = await server.get_pr_diff(repo, pr_number)
-
-            try:
-                files = parse_diff(diff)
-            except DiffParseError as exc:
-                # Deterministic: a redelivery fetches the same diff and fails the
-                # same way, so the delivery stays claimed (no release) and the PR
-                # gets an explicit comment instead of silence or a half review.
-                logger.error("[%s] Could not parse the diff of %s#%s: %s", delivery_id, repo, pr_number, exc)
-                body = f"### 🤖 Review of {head_sha[:7]}\n\n⚠️ Not reviewed: the diff could not be parsed ({exc})."
-                comment_url = await server.post_review_comment(repo, pr_number, body)
-                logger.info("[%s] Posted parse-error comment on %s#%s: %s", delivery_id, repo, pr_number, comment_url)
-                return
-
-            # Lockfiles, vendored/generated/minified code and binaries never reach the LLM.
-            kept, skipped = filter_files(files)
-            if skipped:
-                logger.info("[%s] Skipping %d of %d files", delivery_id, len(skipped), len(files))
-
-            if any(file.hunks for file in kept):
-                # Each FileDiff's `raw` is its exact slice of the diff, so this is
-                # a valid diff of only the kept files (the whole diff if none were skipped).
-                # The model may read files and run checks, always on this repo and commit.
-                pinned = PinnedArguments(repo=repo, pr_number=pr_number, head_sha=head_sha)
-                reviewed = "".join(file.raw for file in kept)
-                # The repo's own docs that relate to the change: search for candidates,
-                # then the model keeps those the change must follow (maybe none).
-                # Neither step fails the review: no docs, or the search order, instead.
-                docs = []
-                if len(reviewed) <= MAX_DIFF_CHARS:
-                    candidates = await server.find_repo_docs(repo, reviewed, limit=DOC_CANDIDATES)
-                    docs = await pick_docs(reviewed, candidates)
-                outcome = await review_with_tools(reviewed, pinned=pinned, server=server, docs=docs)
-            else:
-                # Nothing left with text lines: only skipped files, renames or mode changes.
-                outcome = ReviewOutcome("Nothing to review: this PR has no reviewable text changes.")
-
-            # One review comment per PR, replaced on every push (the server upserts).
-            # The checks section is written by host code from the real results.
-            body = (
-                f"{_comment_header(head_sha, files)}\n\n{outcome.text}"
-                f"{checks_section(outcome.checks)}{_skipped_section(skipped)}"
+        pinned = PinnedArguments(repo=repo, pr_number=pr_number, head_sha=head_sha)
+        thread = thread_id(repo, pr_number)
+        # Two pushes to one PR must not interleave: each run reads and writes its memory.
+        async with _pr_lock(thread), open_review_server() as server, open_memory() as memory:
+            graph = build_graph().compile(checkpointer=memory)
+            state = await graph.ainvoke(
+                {"repo": repo, "pr_number": pr_number, "head_sha": head_sha, "done": False, "posted_url": ""},
+                {"configurable": {"thread_id": thread}},
+                context=RunContext(server=server, pinned=pinned, generate_fn=generate, pick=pick_docs),
             )
-            comment_url = await server.post_review_comment(repo, pr_number, body)
-        logger.info("[%s] Posted comment on %s#%s: %s", delivery_id, repo, pr_number, comment_url)
+        if state.get("posted_url"):
+            logger.info("[%s] Posted review on %s#%s: %s", delivery_id, repo, pr_number, state["posted_url"])
 
     except ReviewError as exc:
         # LLM review failure due to rate limit issues etc

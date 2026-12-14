@@ -13,3 +13,6 @@ wheels/
 .env
 # Claude Code notes (tutor state, roadmap, Q&A)
 .claude/
+
+# Review memory (LangGraph checkpoints) and other local data
+data/

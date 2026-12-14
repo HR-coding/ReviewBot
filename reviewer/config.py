@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     mcp_server_token: SecretStr = Field(min_length=32)
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8100
+    # The review graph's memory: per PR, the last reviewed commit and open findings.
+    review_memory_path: Path = PROJECT_ROOT / "data" / "review_memory.sqlite"
 
     @property
     def mcp_url(self) -> str:
