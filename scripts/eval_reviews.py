@@ -47,9 +47,14 @@ async def fetch_reviews(repo: str, prs: list[int], token: str) -> dict[int, Post
             if not ours:
                 continue
             latest = ours[-1]
-            response = await gh.get(f"/repos/{repo}/pulls/{pr}/reviews/{latest['id']}/comments", params={"per_page": 100})
+            # The PR's comment list, not the review's: only this one says which line a comment is on.
+            response = await gh.get(f"/repos/{repo}/pulls/{pr}/comments", params={"per_page": 100})
             response.raise_for_status()
-            comments = tuple(PostedComment(c["path"], c.get("line"), c["body"]) for c in response.json())
+            comments = tuple(
+                PostedComment(c["path"], c.get("line"), c["body"])
+                for c in response.json()
+                if c["pull_request_review_id"] == latest["id"]
+            )
             reviews[pr] = PostedReview(latest["body"], comments)
     return reviews
 
