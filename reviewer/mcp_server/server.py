@@ -18,7 +18,8 @@ To use the MCP Inspector: `npx @modelcontextprotocol/inspector`, transport
 The pieces:
 - `context.py`: `AppContext` (shared by every call) and the startup/shutdown lifespan.
 - `arguments.py`: validated argument types (`Repo`, `Sha`, `RepoPath`, ...).
-- `github_tools.py`: `get_pr_diff`, `get_file_content`, `post_review_comment`.
+- `github_tools.py`: `get_pr_diff`, `get_file_content`, `post_review_comment`, and the
+  host's `post_review`, `reply_to_review_comment`, `get_compare_diff`.
 - `sandbox_tools.py`: `run_check`.
 - `docs_tools.py`: `find_repo_docs`.
 - `workspaces.py`: `WorkspaceCache`, prepared source + dependencies per commit.
@@ -39,7 +40,7 @@ from reviewer.config import settings
 from reviewer.github import GitHubClient
 from reviewer.mcp_server.context import AppContext, OpenDocsFn, make_lifespan
 from reviewer.mcp_server.docs_tools import open_docs_index, register_docs_tools
-from reviewer.mcp_server.github_tools import register_github_tools
+from reviewer.mcp_server.github_tools import register_github_tools, register_review_tools
 from reviewer.mcp_server.sandbox_tools import RunTestFn, register_sandbox_tools, run_test_in_container
 from reviewer.mcp_server.workspaces import PrepareFn
 from reviewer.sandbox.docker_helpers import remove_stale_containers
@@ -76,6 +77,7 @@ def create_server(
     lifespan = make_lifespan(make_github, work_base or default_base(), sweep_containers, make_prepare, open_docs)
     mcp = MCPServer("pr-reviewer", lifespan=lifespan)
     register_github_tools(mcp)
+    register_review_tools(mcp)
     register_sandbox_tools(mcp, run_test)
     register_docs_tools(mcp)
     return mcp

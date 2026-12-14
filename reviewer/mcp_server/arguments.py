@@ -7,7 +7,7 @@ the model in the tool's schema.
 
 from typing import Annotated
 
-from pydantic import AfterValidator, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from reviewer.github import is_valid_repo, is_valid_repo_path, is_valid_sha
 from reviewer.sandbox.run_repro_test import MAX_TEST_CODE_BYTES
@@ -43,6 +43,7 @@ EndLine = Annotated[int | None, Field(ge=1, description="Last line to return (in
 # GitHub refuses comment bodies over 65,536 characters; the hidden marker the
 # client adds needs a little room.
 MAX_COMMENT_CHARS = 65_000
+MAX_REVIEW_COMMENTS = 50  # inline comments in one review (the host sends at most 10)
 CommentBody = Annotated[str, Field(min_length=1, max_length=MAX_COMMENT_CHARS, description="Markdown body of the review")]
 
 # Length in characters here; the byte cap and the compile check run in the tool.
@@ -50,3 +51,15 @@ TestCode = Annotated[
     str,
     Field(min_length=1, max_length=MAX_TEST_CODE_BYTES, description="The complete pytest file (test_repro.py)"),
 ]
+
+
+class InlineComment(BaseModel):
+    """One inline review comment: on `line` of the new version of `path` (side RIGHT)."""
+
+    path: RepoPath
+    line: Annotated[int, Field(ge=1)]
+    body: CommentBody
+
+
+InlineComments = Annotated[list[InlineComment], Field(max_length=MAX_REVIEW_COMMENTS)]
+CommentId = Annotated[int, Field(ge=1, description="Id of a review comment on the pull request")]
