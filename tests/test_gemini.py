@@ -9,6 +9,7 @@ from pydantic import SecretStr
 
 from reviewer.agent import nodes
 from reviewer.agent.nodes import ReviewError, generate, response_text, wrap_diff
+from reviewer.agent.usage import TokenUsage, track_usage
 
 DIFF = "diff --git a/a.py b/a.py\n+x = 1\n"
 CONFIG = types.GenerateContentConfig(system_instruction="Review it.", temperature=0.2)
@@ -98,6 +99,29 @@ class TestGenerate:
 
         assert await ask() == "### 🔴 Critical\n- bug"
         assert len(fake_gemini.calls) == 1
+
+    async def test_records_the_token_usage_of_the_review(self, fake_gemini):
+        fake_gemini.response = SimpleNamespace(
+            text="ok",
+            candidates=[],
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=120, candidates_token_count=30, thoughts_token_count=50
+            ),
+        )
+
+        with track_usage() as usage:
+            await ask()
+            await ask()
+
+        assert usage == TokenUsage(calls=2, input_tokens=240, output_tokens=60, thinking_tokens=100)
+
+    async def test_a_failed_call_is_not_counted(self, fake_gemini):
+        fake_gemini.error = gemini_error(400)
+
+        with track_usage() as usage, pytest.raises(ReviewError):
+            await ask()
+
+        assert usage.calls == 0
 
     async def test_request_shape(self, fake_gemini):
         await ask("PROMPT")
