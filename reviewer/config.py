@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     # The API model ID (from `client.models.list()`), not the display name.
     # Must be usable on your key's free tier; override with GEMINI_MODEL in .env.
     gemini_model: str = "gemini-3.5-flash"
+    # USD per million tokens, used to report what a review costs. Defaults: the
+    # standard paid price of gemini-3.5-flash-lite (output includes thinking).
+    # On the free tier nothing is billed: this is the paid-tier equivalent.
+    gemini_input_price_per_mtok: float = 0.30
+    gemini_output_price_per_mtok: float = 2.50
     # The repo-docs index. Bound to localhost: Qdrant has no auth by default.
     qdrant_url: str = "http://127.0.0.1:6333"
     # The long-lived MCP server. It holds the GitHub token and can post comments,

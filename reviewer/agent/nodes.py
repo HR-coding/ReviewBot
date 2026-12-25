@@ -6,6 +6,7 @@ from google import genai
 from google.genai import errors, types
 
 from reviewer.agent.schemas import SEVERITY_RULES
+from reviewer.agent.usage import record_usage
 from reviewer.config import settings
 
 logger = logging.getLogger(__name__)
@@ -120,7 +121,7 @@ async def generate(
         # event loop (and every other webhook) for the whole LLM call.
         client = genai.Client(api_key=api_key, http_options=_http_options())
         async with client.aio as aclient:
-            return await aclient.models.generate_content(
+            response = await aclient.models.generate_content(
                 model=settings.gemini_model,
                 contents=contents,
                 config=config,
@@ -134,6 +135,8 @@ async def generate(
         # in our code: let it propagate so the task logs the full traceback.
         logger.error("Gemini request failed: %s", type(err).__name__)
         raise ReviewError(f"{type(err).__name__}: {err}") from err
+    record_usage(response)
+    return response
 
 
 def response_text(response: types.GenerateContentResponse) -> str:
