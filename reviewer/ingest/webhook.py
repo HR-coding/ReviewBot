@@ -7,6 +7,7 @@ from reviewer.agent.mcp_host import PinnedArguments, ServerToolError, open_revie
 from reviewer.agent.memory import open_memory
 from reviewer.agent.nodes import ReviewError, generate
 from reviewer.agent.state import RunContext, thread_id
+from reviewer.agent.usage import track_usage
 from reviewer.ingest.deduplication import DeliveryStore
 
 import asyncio
@@ -71,13 +72,15 @@ async def process_pull_request(delivery_id: str, repo: str, pr_number: int, head
         pinned = PinnedArguments(repo=repo, pr_number=pr_number, head_sha=head_sha)
         thread = thread_id(repo, pr_number)
         # Two pushes to one PR must not interleave: each run reads and writes its memory.
-        async with _pr_lock(thread), open_review_server() as server, open_memory() as memory:
-            graph = build_graph().compile(checkpointer=memory)
-            state = await graph.ainvoke(
-                {"repo": repo, "pr_number": pr_number, "head_sha": head_sha, "done": False, "posted_url": ""},
-                {"configurable": {"thread_id": thread}},
-                context=RunContext(server=server, pinned=pinned, generate_fn=generate, pick=pick_docs),
-            )
+        with track_usage() as usage:
+            async with _pr_lock(thread), open_review_server() as server, open_memory() as memory:
+                graph = build_graph().compile(checkpointer=memory)
+                state = await graph.ainvoke(
+                    {"repo": repo, "pr_number": pr_number, "head_sha": head_sha, "done": False, "posted_url": ""},
+                    {"configurable": {"thread_id": thread}},
+                    context=RunContext(server=server, pinned=pinned, generate_fn=generate, pick=pick_docs),
+                )
+        logger.info("[%s] Model usage for %s#%s: %s", delivery_id, repo, pr_number, usage.describe())
         if state.get("posted_url"):
             logger.info("[%s] Posted review on %s#%s: %s", delivery_id, repo, pr_number, state["posted_url"])
 
