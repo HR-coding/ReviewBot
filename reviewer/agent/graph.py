@@ -123,7 +123,7 @@ async def validate_findings(state: ReviewState, runtime: Runtime[RunContext]) ->
         ctx.outcome.result,
         ctx.kept,
         previous=_open(state),
-        any_check_failed=any(c.result.status == "failed" for c in ctx.outcome.checks),
+        confirmed=[c.finding for c in ctx.outcome.checks if c.result.status == "failed"],
     )
     if ctx.validated.problems:
         logger.info("Validation: %s", "; ".join(ctx.validated.problems))

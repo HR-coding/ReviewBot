@@ -10,12 +10,14 @@ times); what it can't, or still gets wrong, is handled by host code:
     same path + line + category twice  problem; the repeat is dropped if it stays
     repeats an earlier open finding    problem; the repeat is dropped if it stays
     more than MAX_INLINE inline        the most severe are kept, the rest counted
-    verified_by_check with no failed   corrected to False (the host knows which
-      check in this review               checks ran)
+    verified_by_check                  set by the host: True only if a check
+                                         named after this finding failed
+    a failed check whose finding       problem: report it under that title
+      isn't in the review
     unknown id in fixed_previous       ignored
 """
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 
 from reviewer.agent.schemas import SEVERITY_ORDER, Finding, OpenFinding, ReviewResult
@@ -34,14 +36,23 @@ class Validated:
     over_cap: int = 0  # inline findings left out because of MAX_INLINE
 
 
+def title_key(title: str) -> str:
+    """A finding title as it is matched with a check: case and spacing don't count."""
+    return " ".join(title.split()).casefold()
+
+
 def validate(
     result: ReviewResult,
     files: list[FileDiff],
     *,
     previous: Sequence[OpenFinding] = (),
-    any_check_failed: bool = False,
+    confirmed: Collection[str] = (),
 ) -> Validated:
-    """Sort the findings into inline / summary / dropped, and say what the model got wrong."""
+    """Sort the findings into inline / summary / dropped, and say what the model got wrong.
+
+    `confirmed` holds the finding titles that a failed run_check was named after.
+    """
+    confirmed_keys = {title_key(title): title for title in confirmed if title_key(title)}
     by_path = {f.path: f for f in files if f.path}
     commentable = {path: f.commentable_lines() for path, f in by_path.items()}
     earlier = {(p.path, p.line, p.category): p.id for p in previous}
@@ -50,8 +61,9 @@ def validate(
 
     for number, finding in enumerate(result.findings, start=1):
         label = f"finding {number} ({finding.title!r})"
-        if not any_check_failed and finding.verified_by_check:
-            finding = finding.model_copy(update={"verified_by_check": False})
+        verified = title_key(finding.title) in confirmed_keys
+        if finding.verified_by_check != verified:
+            finding = finding.model_copy(update={"verified_by_check": verified})
         if finding.path not in by_path:
             out.problems.append(f"{label}: {finding.path!r} is not a file in this diff")
             continue
@@ -67,6 +79,14 @@ def validate(
             out.inline.append(finding)
         else:
             out.summary.append(finding)
+
+    reported = {title_key(f.title) for f in result.findings}
+    for key, title in confirmed_keys.items():
+        if key not in reported:
+            out.problems.append(
+                f"run_check failed for {title!r}, so that bug is confirmed, but no finding has this title: "
+                "report it with exactly this title"
+            )
 
     out.inline.sort(key=lambda f: SEVERITY_ORDER[f.severity])  # stable: the model's order within a severity
     if len(out.inline) > MAX_INLINE:

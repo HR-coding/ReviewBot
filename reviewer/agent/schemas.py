@@ -37,7 +37,7 @@ class Finding(BaseModel):
         default=None, description="The repository doc section this relies on, as 'path > heading', if any."
     )
     verified_by_check: bool = Field(
-        default=False, description="True only if a run_check in this review returned 'failed' for this bug."
+        default=False, description="Leave false: the bot sets it when a run_check for this finding failed."
     )
 
 
