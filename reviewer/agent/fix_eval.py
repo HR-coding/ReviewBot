@@ -13,13 +13,15 @@ deletes (the fix had added a check), the line where the deleted code stood.
 A finding catches the bug when it is in the bug's file within SLACK lines of
 where the bug is, AND a judge (an LLM, injected) agrees it describes the same
 defect. Location alone over-counts: any comment near the bug would match.
+The judge is stricter than a person, so its verdicts can be overruled by hand
+(apply_hand_verdicts).
 """
 
 import hashlib
 import json
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from statistics import median
 from typing import Literal
@@ -169,6 +171,33 @@ async def score_run(case: FixCase, record: RunRecord, case_diff: str, judge: Jud
         if await judge(case, finding):
             return CaseScore(case, record.run, True, len(findings), len(near), True, finding.section, record.seconds)
     return CaseScore(case, record.run, True, len(findings), len(near), False, "", record.seconds)
+
+
+def load_hand_verdicts(path: Path) -> dict[tuple[str, int], bool]:
+    """Verdicts a person gave, one per review: tab-separated case id, run, y or n; # starts a comment."""
+    verdicts: dict[tuple[str, int], bool] = {}
+    if not path.exists():
+        return verdicts
+    for number, line in enumerate(path.read_text().splitlines(), start=1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        case_id, run, answer = line.split("\t")[:3]
+        if answer not in ("y", "n"):
+            raise ValueError(f"{path}:{number}: same_bug must be y or n, not {answer!r}")
+        verdicts[(case_id, int(run))] = answer == "y"
+    return verdicts
+
+
+def apply_hand_verdicts(scores: Iterable[CaseScore], verdicts: dict[tuple[str, int], bool]) -> list[CaseScore]:
+    """The scores with a person's verdict in place of the judge's, where there is one."""
+    out = []
+    for s in scores:
+        verdict = verdicts.get((s.case.id, s.run))
+        if verdict is None or verdict == s.hit or not s.ok:
+            out.append(s)
+        else:
+            out.append(replace(s, hit=verdict, severity=s.severity if verdict else ""))
+    return out
 
 
 @dataclass
