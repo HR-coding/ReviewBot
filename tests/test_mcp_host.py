@@ -232,7 +232,8 @@ class TestWhatTheModelSees:
             assert not {"repo", "head_sha", "pr_number"} & set(schema["properties"])
             assert not {"repo", "head_sha", "pr_number"} & set(schema.get("required", []))
         run_check = model.declarations()["run_check"].parameters_json_schema
-        assert isinstance(run_check, dict) and set(run_check["properties"]) == {"test_code"}
+        assert isinstance(run_check, dict) and set(run_check["properties"]) == {"finding", "test_code"}
+        assert run_check["required"] == ["finding", "test_code"]
 
     async def test_the_diff_goes_in_as_untrusted_data_and_the_answer_comes_back(self, server):
         model = ScriptedModel(ONE_FINDING)
@@ -286,12 +287,12 @@ class TestToolCalls:
         assert "missing.py does not exist" in (missing.response or {})["error"]
         assert "relative path" in (escape.response or {})["error"]
 
-    async def test_check_results_are_recorded(self, server, sandbox):
-        model = ScriptedModel([("run_check", {"test_code": TEST})], ONE_FINDING)
+    async def test_check_results_are_recorded_with_their_finding(self, server, sandbox):
+        model = ScriptedModel([("run_check", {"finding": "Mean of [] crashes", "test_code": TEST})], ONE_FINDING)
         outcome = await review(server, model)
 
-        assert sandbox.tests_run == [TEST]
-        assert outcome.checks == [CheckRecord(TEST, check_result("failed"))]
+        assert sandbox.tests_run == [TEST]  # the finding is the host's: the server never sees it
+        assert outcome.checks == [CheckRecord(TEST, check_result("failed"), "Mean of [] crashes")]
         (response,) = model.responses(1)
         assert (response.response or {})["status"] == "failed"
 

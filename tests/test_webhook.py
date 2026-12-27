@@ -428,13 +428,16 @@ class TestPostedReview:
         assert "Checks run" not in fake_server.bodies[0]
 
     @pytest.mark.parametrize("check_failed", [True, False])
-    def test_verified_is_shown_only_if_a_check_failed(self, post_webhook, opened, fake_server, fake_review, check_failed):
+    def test_verified_is_shown_only_if_the_findings_check_failed(
+        self, post_webhook, opened, fake_server, fake_review, check_failed
+    ):
         result = CheckResult(
             status="failed" if check_failed else "passed", passed=int(not check_failed), failed=int(check_failed),
             errors=0, skipped=0, duration_s=0.1, output_tail="", failures=[],
         )
-        fake_review.checks_to_return = [CheckRecord("def test_x(): ...", result)]
-        fake_review.results_to_return = [ReviewResult(findings=[a_finding(verified_by_check=True)])]
+        fake_review.checks_to_return = [CheckRecord("def test_x(): ...", result, finding="FAKE FINDING")]
+        # The model's own flag is not trusted either way: only the check decides.
+        fake_review.results_to_return = [ReviewResult(findings=[a_finding(verified_by_check=not check_failed)])]
 
         post_webhook("pull_request", opened, delivery="delivery-37")
 

@@ -39,9 +39,9 @@ def earlier(id: int = 4, *, line: int = 3, category: Category = "bug") -> OpenFi
     )
 
 
-def run(*findings: Finding, fixed: list[int] | None = None, previous=(), any_check_failed=False):
+def run(*findings: Finding, fixed: list[int] | None = None, previous=(), confirmed=()):
     result = ReviewResult(findings=list(findings), fixed_previous=fixed or [])
-    return validate(result, FILES, previous=previous, any_check_failed=any_check_failed)
+    return validate(result, FILES, previous=previous, confirmed=confirmed)
 
 
 class TestPlacement:
@@ -99,9 +99,28 @@ class TestHostCorrections:
         out = run(finding(verified_by_check=True))
         assert out.inline[0].verified_by_check is False
 
-    def test_verified_is_kept_when_a_check_failed(self):
-        out = run(finding(verified_by_check=True), any_check_failed=True)
+    def test_a_failed_check_marks_its_finding_even_if_the_model_did_not(self):
+        out = run(finding(title="Mean of [] divides by zero"), confirmed=["mean of []  divides by ZERO"])
         assert out.inline[0].verified_by_check is True
+        assert out.problems == []
+
+    def test_a_failed_check_for_another_finding_marks_only_that_one(self):
+        out = run(
+            finding(2, title="Empty list crashes", verified_by_check=True),
+            finding(3, title="Wrong rounding"),
+            confirmed=["Wrong rounding"],
+        )
+        assert [(f.title, f.verified_by_check) for f in out.inline] == [("Empty list crashes", False), ("Wrong rounding", True)]
+
+    def test_a_failed_check_whose_finding_is_missing_is_a_problem(self):
+        out = run(finding(title="Something else"), confirmed=["Empty list crashes"])
+        assert out.inline[0].verified_by_check is False
+        (problem,) = out.problems
+        assert "'Empty list crashes'" in problem and "no finding has this title" in problem
+
+    def test_a_check_named_after_no_finding_is_ignored(self):
+        out = run(finding(), confirmed=["", "   "])
+        assert out.problems == []
 
     def test_only_known_fixed_ids_are_kept_once(self):
         out = run(fixed=[4, 99, 4, 5], previous=[earlier(4), earlier(5, line=10)])
