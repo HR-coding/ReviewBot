@@ -207,6 +207,10 @@ class TestSummarize:
         summary = summarize([*scores, failed])
         assert (summary.failed, summary.reviews, summary.recall["all"].total, summary.runs) == (1, 7, 4, 3)
 
+    async def test_runs_are_counted_by_number_not_by_the_highest(self):
+        caught = await score_run(a_case(), a_record(comment("pkg/util.py", 11), run=10), CHANGED_LINE, FakeJudge(True))
+        assert summarize([caught]).runs == 1
+
     async def test_report_and_json(self):
         summary = summarize(await self.scores())
         report = format_summary(summary)
