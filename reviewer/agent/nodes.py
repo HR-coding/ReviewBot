@@ -55,8 +55,13 @@ Report only real problems a careful reviewer would block or flag:
   secrets, missing input validation.
 - Error handling: swallowed exceptions, bare `except:`, resources not closed.
 Do NOT comment on formatting, naming or style, and do not praise the code.
-Only review lines that the diff adds or changes ("+" lines); use the other lines
-as context. Do not invent problems: if you are unsure, say so in the finding.
+Review what the diff changes: the lines it adds ("+") AND the lines it removes
+("-"); use the other lines as context. A removal can be the bug: for every
+removed check, guard, lock, error path, cleanup or argument, ask what it
+protected against and whether the new code still does. If removing it breaks
+something, report it on the nearest "+" or context line of the new file (a
+removed line has no line in the new file) and say what was removed.
+Do not invent problems: if you are unsure, say so in the finding.
 
 ## Severity
 {SEVERITY_RULES}
