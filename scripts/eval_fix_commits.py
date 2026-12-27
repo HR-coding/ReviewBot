@@ -6,12 +6,17 @@
     uv run python scripts/eval_fix_commits.py run --runs 3
     # 3. judge and report (judge verdicts are cached, so this can be re-run for free)
     uv run python scripts/eval_fix_commits.py score
+    # a change measured on a subset: its own run number, scored on those cases only
+    uv run python scripts/eval_fix_commits.py run --numbers 10 --only $(cat .claude/evals/large/usage_sample.txt)
+    uv run python scripts/eval_fix_commits.py score --runs 10 --only $(cat .claude/evals/large/usage_sample.txt)
     # tokens and cost per review (reviews saved since token tracking was added)
     uv run python scripts/eval_fix_commits.py usage
 
 The review is the real graph (docs, tool loop, validator, corrections, renderer)
 with a server wrapper that hands it the case's diff and keeps the review it
 would have posted. The model's tools still work: the head commit exists upstream.
+Reviews the judge rejected can be overruled by hand in hand_verdicts.tsv; `score`
+prints the judge's report and, if there are any, the hand-corrected one.
 `run` saves each review as it finishes and skips those already saved, so a run
 stopped by the daily Gemini quota continues the next day. See fix_eval.py for
 how cases and scores are defined.
@@ -38,6 +43,8 @@ from reviewer.agent.evaluation import Finding, PostedComment, PostedReview
 from reviewer.agent.fix_eval import (
     FixCase,
     JudgeCache,
+    apply_hand_verdicts,
+    load_hand_verdicts,
     RunRecord,
     format_summary,
     format_usage,
@@ -169,11 +176,11 @@ async def review_case(server: ReviewServer, case: FixCase, diff: str, paced: Pac
     return dry.posted
 
 
-async def run(runs: int, only: set[str] | None) -> None:
+async def run(numbers: list[int], only: set[str] | None) -> None:
     cases = [c for c in load_cases(ROOT / "cases.jsonl") if not only or c.id in only]
     paced = Paced()
-    todo = [(r, c) for r in range(runs) for c in cases if not (ROOT / "runs" / f"run-{r}" / f"{c.id}.json").exists()]
-    print(f"{len(todo)} reviews to do ({len(cases)} cases x {runs} runs)", flush=True)
+    todo = [(r, c) for r in numbers for c in cases if not (ROOT / "runs" / f"run-{r}" / f"{c.id}.json").exists()]
+    print(f"{len(todo)} reviews to do ({len(cases)} cases x {len(numbers)} runs)", flush=True)
     async with open_review_server() as server:
         for done, (r, case) in enumerate(todo, 1):
             diff = (ROOT / "diffs" / f"{case.id}.diff").read_text()
@@ -238,8 +245,8 @@ def load_records(runs: set[int] | None) -> list[RunRecord]:
     return [r for r in records if runs is None or r.run in runs]
 
 
-def usage(runs: set[int] | None) -> None:
-    cases = {c.id: c for c in load_cases(ROOT / "cases.jsonl")}
+def usage(runs: set[int] | None, only: set[str] | None) -> None:
+    cases = {c.id: c for c in load_cases(ROOT / "cases.jsonl") if not only or c.id in only}
     records = [r for r in load_records(runs) if r.case_id in cases]
     print("tokens and cost per review (paid-tier prices from settings):")
     print(format_usage("all", usage_stats(records)))
@@ -249,8 +256,8 @@ def usage(runs: set[int] | None) -> None:
         print(format_usage(kind, usage_stats(r for r in records if cases[r.case_id].kind == kind)))
 
 
-async def score(save: bool, runs: set[int] | None) -> None:
-    cases = {c.id: c for c in load_cases(ROOT / "cases.jsonl")}
+async def score(save: bool, runs: set[int] | None, only: set[str] | None) -> None:
+    cases = {c.id: c for c in load_cases(ROOT / "cases.jsonl") if not only or c.id in only}
     judge = JudgeCache(ROOT / "judge.jsonl").wrap(make_judge(Paced()))
     scores = []
     for record in load_records(runs):
@@ -265,12 +272,21 @@ async def score(save: bool, runs: set[int] | None) -> None:
     summary = summarize(scores)
     report = format_summary(summary)
     print(report)
+    verdicts = load_hand_verdicts(ROOT / "hand_verdicts.tsv")
+    corrected = apply_hand_verdicts(scores, verdicts)
+    changed = sum(a.hit != b.hit for a, b in zip(scores, corrected, strict=True))
+    corrected_report = format_summary(summarize(corrected)) if changed else ""
+    if changed:
+        print(f"\nhand-corrected ({changed} judge verdicts overruled):")
+        print(corrected_report)
     if save:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         out = ROOT / "results" / stamp
         out.mkdir(parents=True)
         (out / "summary.json").write_text(json.dumps(summary_to_json(summary), indent=2) + "\n")
         (out / "report.txt").write_text(report + "\n")
+        if changed:
+            (out / "report_hand_corrected.txt").write_text(corrected_report + "\n")
         rows = [
             {"case": s.case.id, "run": s.run, "kind": s.case.kind, "group": s.case.group, "category": s.case.category,
              "ok": s.ok, "findings": s.findings, "near": s.near, "hit": s.hit, "severity": s.severity, "seconds": s.seconds}
@@ -286,23 +302,26 @@ def main() -> None:
     b = sub.add_parser("build")
     b.add_argument("--selected", type=Path, default=ROOT / "selected.jsonl")
     r = sub.add_parser("run")
-    r.add_argument("--runs", type=int, default=3)
+    r.add_argument("--runs", type=int, default=3, help="do runs 0 to RUNS-1")
+    r.add_argument("--numbers", type=int, nargs="+", help="do these run numbers instead")
     r.add_argument("--only", nargs="*", help="case ids")
     s = sub.add_parser("score")
     s.add_argument("--save", action="store_true")
     s.add_argument("--runs", type=int, nargs="*", help="run numbers to score (default: all)")
+    s.add_argument("--only", nargs="*", help="case ids (default: all)")
     u = sub.add_parser("usage")
     u.add_argument("--runs", type=int, nargs="*", help="run numbers to include (default: all)")
+    u.add_argument("--only", nargs="*", help="case ids (default: all)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if args.command == "build":
         build(args.selected)
     elif args.command == "run":
-        asyncio.run(run(args.runs, set(args.only) if args.only else None))
+        asyncio.run(run(args.numbers or list(range(args.runs)), set(args.only) if args.only else None))
     elif args.command == "usage":
-        usage(set(args.runs) if args.runs else None)
+        usage(set(args.runs) if args.runs else None, set(args.only) if args.only else None)
     else:
-        asyncio.run(score(args.save, set(args.runs) if args.runs else None))
+        asyncio.run(score(args.save, set(args.runs) if args.runs else None, set(args.only) if args.only else None))
 
 
 if __name__ == "__main__":
