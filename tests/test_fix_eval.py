@@ -7,13 +7,16 @@ import pytest
 
 from reviewer.agent.evaluation import Finding, PostedComment, PostedReview
 from reviewer.agent.fix_eval import (
+    CaseScore,
     FixCase,
     JudgeCache,
     RunRecord,
+    apply_hand_verdicts,
     bug_spans,
     format_summary,
     is_near,
     load_cases,
+    load_hand_verdicts,
     score_run,
     summarize,
     summary_to_json,
@@ -209,6 +212,40 @@ class TestSummarize:
         report = format_summary(summary)
         assert "3/4 (75%)" in report and "concurrency" in report
         assert json.loads(json.dumps(summary_to_json(summary)))["recall"]["all"] == [3, 4]
+
+
+class TestHandVerdicts:
+    def test_loads_case_run_and_answer_skipping_comments(self, tmp_path: Path):
+        path = tmp_path / "hand.tsv"
+        path.write_text("# case\trun\tsame_bug\nlib-1\t0\ty\n\nlib-2\t2\tn\n")
+
+        assert load_hand_verdicts(path) == {("lib-1", 0): True, ("lib-2", 2): False}
+
+    def test_no_file_means_no_verdicts(self, tmp_path: Path):
+        assert load_hand_verdicts(tmp_path / "missing.tsv") == {}
+
+    def test_an_answer_other_than_y_or_n_is_refused(self, tmp_path: Path):
+        path = tmp_path / "hand.tsv"
+        path.write_text("lib-1\t0\tyes\n")
+
+        with pytest.raises(ValueError, match="hand.tsv:1"):
+            load_hand_verdicts(path)
+
+    def test_a_verdict_overrules_the_judge_for_that_review_only(self):
+        rejected = CaseScore(a_case(), 0, ok=True, findings=1, near=1, hit=False)
+        other_run = CaseScore(a_case(), 1, ok=True, findings=1, near=1, hit=False)
+        accepted = CaseScore(a_case(id="lib-2"), 0, ok=True, findings=1, near=1, hit=True, severity="Warning")
+
+        out = apply_hand_verdicts([rejected, other_run, accepted], {("lib-1", 0): True, ("lib-2", 0): False})
+
+        assert [s.hit for s in out] == [True, False, False]
+        assert out[2].severity == ""
+        assert rejected.hit is False  # the judge's scores are left as they were
+
+    def test_a_failed_review_stays_failed(self):
+        failed = CaseScore(a_case(), 0, ok=False)
+
+        assert apply_hand_verdicts([failed], {("lib-1", 0): True}) == [failed]
 
 
 def test_cases_round_trip(tmp_path: Path):
