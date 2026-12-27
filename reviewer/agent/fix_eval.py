@@ -232,7 +232,7 @@ class Summary:
 
 def summarize(scores: Iterable[CaseScore]) -> Summary:
     scores = list(scores)
-    runs = max((s.run for s in scores), default=0) + 1
+    runs = len({s.run for s in scores})
     summary = Summary(runs=runs)
     by_case: dict[str, list[CaseScore]] = defaultdict(list)
     bug_findings, clean_findings, seconds = [], [], []
